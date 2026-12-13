@@ -1,0 +1,51 @@
+databases:
+  - name: opportunityhub-db
+    plan: free
+    databaseName: opportunityhub
+    user: opportunityhub
+
+services:
+  - type: web
+    name: opportunityhub-api
+    runtime: node
+    plan: free
+    rootDir: backend
+    buildCommand: npm ci && npm run build && cp src/db/schema.sql dist/db/schema.sql
+    startCommand: node dist/db/migrate.js && node dist/db/seed.js && node dist/server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TRUST_PROXY
+        value: "1"
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_SAME_SITE
+        value: none
+      - key: DATABASE_URL
+        fromDatabase:
+          name: opportunityhub-db
+          property: connectionString
+      - key: JWT_ACCESS_SECRET
+        generateValue: true
+      - key: JWT_REFRESH_SECRET
+        generateValue: true
+      - key: UPLOAD_SIGNING_SECRET
+        generateValue: true
+      - key: CORS_ORIGIN
+        sync: false # Set to your deployed frontend URL, e.g. https://opportunityhub-web.onrender.com
+      - key: PUBLIC_API_URL
+        sync: false # Set to your deployed API URL, e.g. https://opportunityhub-api.onrender.com
+
+  - type: web
+    name: opportunityhub-web
+    runtime: node
+    plan: free
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    startCommand: npm run start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NEXT_PUBLIC_API_URL
+        sync: false # Set to your deployed API URL, e.g. https://opportunityhub-api.onrender.com
