@@ -12,6 +12,7 @@ import {
   signAccessToken,
 } from '../utils/jwt';
 import { authenticate, currentUser } from '../middleware/auth';
+import { CsrfOptions, createTrustedOriginMiddleware } from '../middleware/csrf';
 import { AuthRateLimitOptions, createAuthRateLimiter } from '../middleware/rateLimit';
 
 export const REFRESH_COOKIE = 'oh_refresh';
@@ -36,7 +37,7 @@ function clearRefreshCookie(res: Response) {
   res.clearCookie(REFRESH_COOKIE, opts);
 }
 
-async function issueSession(res: Response, userId: string) {
+async function buildSessionResponse(res: Response, userId: string, preIssuedRefreshToken?: string) {
   const u = await queryOne<{
     id: string;
     role: AuthUser['role'];
@@ -46,7 +47,7 @@ async function issueSession(res: Response, userId: string) {
   }>(`SELECT id, role, company_id, name, email FROM users WHERE id = $1`, [userId]);
   if (!u) throw unauthorized('User no longer exists');
   const authUser: AuthUser = { id: u.id, role: u.role, companyId: u.company_id };
-  const refreshToken = await issueRefreshToken(u.id);
+  const refreshToken = preIssuedRefreshToken ?? (await issueRefreshToken(u.id));
   setRefreshCookie(res, refreshToken);
   return {
     accessToken: signAccessToken(authUser),
@@ -59,19 +60,25 @@ async function issueSession(res: Response, userId: string) {
 // In a production campus deployment, academic records should be imported from
 // the university ERP or require placement-cell verification before eligibility.
 const registerSchema = z.object({
-  name: z.string().min(2),
-  email: z.string().email(),
+  name: z.string().trim().min(2),
+  email: z.string().trim().email(),
   password: z.string().min(8),
-  branch: z.string().min(1),
+  branch: z.string().trim().min(1),
   cgpa: z.number().min(0).max(10),
   backlogs: z.number().int().min(0).default(0),
 });
 
-const loginSchema = z.object({ email: z.string().email(), password: z.string().min(1) });
+const loginSchema = z.object({ email: z.string().trim().email(), password: z.string().min(1) });
 
-export function createAuthRouter(rateLimitOpts?: AuthRateLimitOptions) {
+export interface AuthRouterOptions {
+  rateLimit?: AuthRateLimitOptions;
+  csrf?: CsrfOptions;
+}
+
+export function createAuthRouter(opts: AuthRouterOptions = {}) {
   const router = Router();
-  const authLimiter = createAuthRateLimiter(rateLimitOpts);
+  const authLimiter = createAuthRateLimiter(opts.rateLimit);
+  const requireTrustedOrigin = createTrustedOriginMiddleware(opts.csrf);
 
   // Self-registration is for students only. Recruiters/admins are created by an admin.
   router.post(
@@ -101,7 +108,7 @@ export function createAuthRouter(rateLimitOpts?: AuthRateLimitOptions) {
         if (isPgUniqueViolation(err)) throw conflict('Email already registered');
         throw err;
       }
-      res.status(201).json(await issueSession(res, userId));
+      res.status(201).json(await buildSessionResponse(res, userId));
     })
   );
 
@@ -116,20 +123,21 @@ export function createAuthRouter(rateLimitOpts?: AuthRateLimitOptions) {
       );
       // Same error for unknown email and bad password to avoid user enumeration.
       if (!u || !(await bcrypt.compare(b.password, u.password_hash))) throw unauthorized('Invalid credentials');
-      res.json(await issueSession(res, u.id));
+      res.json(await buildSessionResponse(res, u.id));
     })
   );
 
   router.post(
     '/refresh',
+    requireTrustedOrigin,
     asyncHandler(async (req, res) => {
       const refreshToken = req.cookies?.[REFRESH_COOKIE];
       if (typeof refreshToken !== 'string' || refreshToken.length < 10) {
         throw unauthorized('Missing refresh token');
       }
       try {
-        const userId = await rotateRefreshToken(refreshToken);
-        res.json(await issueSession(res, userId));
+        const rotated = await rotateRefreshToken(refreshToken);
+        res.json(await buildSessionResponse(res, rotated.userId, rotated.refreshToken));
       } catch (err) {
         clearRefreshCookie(res);
         throw err;
@@ -139,6 +147,7 @@ export function createAuthRouter(rateLimitOpts?: AuthRateLimitOptions) {
 
   router.post(
     '/logout',
+    requireTrustedOrigin,
     asyncHandler(async (req, res) => {
       const refreshToken = req.cookies?.[REFRESH_COOKIE];
       if (typeof refreshToken === 'string' && refreshToken.length >= 10) {

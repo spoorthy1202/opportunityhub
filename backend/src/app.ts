@@ -4,6 +4,8 @@ import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import { env } from './config/env';
+import { pool } from './db/pool';
+import { CSRF_HEADER_NAME, CsrfOptions } from './middleware/csrf';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
 import { AuthRateLimitOptions } from './middleware/rateLimit';
 import { createAuthRouter } from './routes/auth';
@@ -11,11 +13,13 @@ import studentRoutes from './routes/students';
 import jobRoutes from './routes/jobs';
 import applicationRoutes from './routes/applications';
 import analyticsRoutes from './routes/analytics';
-import uploadRoutes from './routes/uploads';
+import { createUploadRouter } from './routes/uploads';
 import adminRoutes from './routes/admin';
 
 export interface AppOptions {
   authRateLimit?: AuthRateLimitOptions;
+  uploadSignRateLimit?: AuthRateLimitOptions;
+  csrf?: CsrfOptions;
 }
 
 export function createApp(opts: AppOptions = {}) {
@@ -36,16 +40,30 @@ export function createApp(opts: AppOptions = {}) {
     app.use(morgan(env.NODE_ENV === 'production' ? 'combined' : 'dev'));
   }
 
-  app.use(cors({ origin: env.CORS_ORIGIN, credentials: true }));
+  app.use(
+    cors({
+      origin: env.CORS_ORIGIN,
+      credentials: true,
+      allowedHeaders: ['Content-Type', 'Authorization', CSRF_HEADER_NAME],
+    })
+  );
   app.use(cookieParser());
 
   // express.json only parses application/json, so the raw application/pdf PUT
   // in the uploads router still reaches its own express.raw parser untouched.
   app.use(express.json());
-  app.use('/uploads', uploadRoutes);
+  app.use('/uploads', createUploadRouter(opts.uploadSignRateLimit));
 
   app.get('/health', (_req, res) => res.json({ ok: true }));
-  app.use('/auth', createAuthRouter(opts.authRateLimit));
+  app.get('/health/ready', async (_req, res) => {
+    try {
+      await pool.query('SELECT 1');
+      res.json({ ok: true, db: 'up', storage: env.STORAGE_PROVIDER });
+    } catch {
+      res.status(503).json({ ok: false, db: 'down', storage: env.STORAGE_PROVIDER });
+    }
+  });
+  app.use('/auth', createAuthRouter({ rateLimit: opts.authRateLimit, csrf: opts.csrf }));
   app.use('/students', studentRoutes);
   app.use('/jobs', jobRoutes);
   app.use('/applications', applicationRoutes);

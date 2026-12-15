@@ -1,108 +1,256 @@
 import express, { Router } from 'express';
 import fs from 'fs';
 import { z } from 'zod';
-import { query, queryOne } from '../db/pool';
+import { env } from '../config/env';
+import { queryOne, withTx } from '../db/pool';
 import { authenticate, currentUser, requireRole } from '../middleware/auth';
-import { asyncHandler, badRequest, forbidden, notFound, parse } from '../utils/errors';
+import { AuthRateLimitOptions, createUploadSignRateLimiter } from '../middleware/rateLimit';
+import { asyncHandler, badRequest, forbidden, notFound, parse, parseUuid } from '../utils/errors';
 import {
-  assertValidKey,
-  createSignedUrl,
-  fileExists,
+  assertValidConfirmedKey,
+  assertValidStagingKey,
+  confirmedFileExists,
+  createSignedDownloadUrl,
+  createSignedUpload,
   filePathFor,
+  isConfirmedResumeKey,
+  isJdKey,
+  isStagedResumeKey,
   newResumeKey,
-  saveFile,
+  newStagedJdKey,
+  newStagedResumeKey,
+  promoteStagedPdf,
+  saveStagedFileOnce,
   verifySignature,
 } from '../services/storage';
 
-const router = Router();
+export function createUploadRouter(rateLimitOpts?: AuthRateLimitOptions) {
+  const router = Router();
+  const signLimiter = createUploadSignRateLimiter(rateLimitOpts);
 
-/* ---- Step 1 (student): ask for a short-lived signed PUT URL ---- */
-router.post(
-  '/resume/sign',
-  authenticate,
-  requireRole('student'),
-  asyncHandler(async (req, res) => {
-    const key = newResumeKey(currentUser(req).id);
-    res.json({ key, uploadUrl: createSignedUrl('PUT', key, 300), method: 'PUT', contentType: 'application/pdf' });
-  })
-);
+  /* ---- Step 1a (student): ask for a short-lived signed PUT URL to a staging key ---- */
+  router.post(
+    '/resume/sign',
+    authenticate,
+    requireRole('student'),
+    signLimiter,
+    asyncHandler(async (req, res) => {
+      const key = newStagedResumeKey(currentUser(req).id);
+      const { uploadUrl, headers } = await createSignedUpload(key, 300);
+      res.json({
+        key,
+        uploadUrl,
+        method: 'PUT',
+        contentType: 'application/pdf',
+        headers,
+      });
+    })
+  );
 
-/* ---- Step 2 (browser): PUT the PDF straight to the signed URL.
-        No bearer token here; the signature is the authorisation. ---- */
-router.put(
-  '/local',
-  express.raw({ type: 'application/pdf', limit: '5mb' }),
-  asyncHandler(async (req, res) => {
-    const key = String(req.query.key ?? '');
-    const expires = Number(req.query.expires);
-    const sig = String(req.query.sig ?? '');
-    assertValidKey(key);
-    if (!verifySignature('PUT', key, expires, sig)) throw forbidden('Invalid or expired upload URL');
-    if (!Buffer.isBuffer(req.body) || req.body.length === 0) throw badRequest('Send the PDF as the request body');
-    if (req.body.subarray(0, 4).toString() !== '%PDF') throw badRequest('File is not a valid PDF');
-    saveFile(key, req.body);
-    res.status(200).json({ ok: true });
-  })
-);
+  /* ---- Step 1b (recruiter/admin): ask for a short-lived signed PUT URL for a JD PDF ---- */
+  router.post(
+    '/jd/sign',
+    authenticate,
+    requireRole('recruiter', 'admin'),
+    signLimiter,
+    asyncHandler(async (req, res) => {
+      const user = currentUser(req);
+      let companyId = user.companyId;
+      if (user.role === 'admin') {
+        const parsed = parse(z.object({ companyId: z.string().uuid() }), req.body);
+        const company = await queryOne<{ id: string }>(`SELECT id FROM companies WHERE id = $1`, [
+          parsed.companyId,
+        ]);
+        if (!company) throw notFound('Company not found');
+        companyId = company.id;
+      }
+      if (!companyId) throw forbidden('A company is required to upload a job description');
 
-/* ---- Step 3 (student): confirm, which links the uploaded file to the profile ---- */
-router.post(
-  '/resume/confirm',
-  authenticate,
-  requireRole('student'),
-  asyncHandler(async (req, res) => {
-    const user = currentUser(req);
-    const { key } = parse(z.object({ key: z.string() }), req.body);
-    assertValidKey(key);
-    if (!key.startsWith(`resumes/${user.id}/`)) throw forbidden('Not your upload');
-    if (!fileExists(key)) throw badRequest('File was not uploaded');
-    await query(`UPDATE student_profiles SET resume_key = $2, updated_at = now() WHERE user_id = $1`, [user.id, key]);
-    res.json({ ok: true, key });
-  })
-);
+      const key = newStagedJdKey(companyId);
+      const { uploadUrl, headers } = await createSignedUpload(key, 300);
+      res.json({
+        key,
+        uploadUrl,
+        method: 'PUT',
+        contentType: 'application/pdf',
+        headers,
+      });
+    })
+  );
 
-/* ---- Download: authorised users get a short-lived signed GET URL ---- */
-router.get(
-  '/resume/:studentId/url',
-  authenticate,
-  asyncHandler(async (req, res) => {
-    const user = currentUser(req);
-    const studentId = req.params.studentId;
-
-    if (user.role === 'student' && user.id !== studentId) throw forbidden();
-    if (user.role === 'recruiter') {
-      // Recruiters may only see resumes of students who applied to their company's jobs.
-      const link = await queryOne(
-        `SELECT 1 FROM applications a JOIN jobs j ON j.id = a.job_id
-          WHERE a.student_id = $1 AND j.company_id = $2 LIMIT 1`,
-        [studentId, user.companyId]
-      );
-      if (!link) throw forbidden('This student has not applied to your company');
-    }
-
-    const row = await queryOne<{ resume_key: string | null }>(
-      `SELECT resume_key FROM student_profiles WHERE user_id = $1`,
-      [studentId]
+  /* ---- Step 2 (local provider only): PUT the PDF straight to the signed staging URL.
+          Write-once (`wx`) prevents reusing an upload URL to overwrite an existing upload.
+          When STORAGE_PROVIDER=s3, browsers upload directly to S3 and these routes are not mounted. ---- */
+  if (env.STORAGE_PROVIDER === 'local') {
+    router.put(
+      '/local',
+      express.raw({ type: 'application/pdf', limit: '5mb' }),
+      asyncHandler(async (req, res) => {
+        const key = String(req.query.key ?? '');
+        const expires = Number(req.query.expires);
+        const sig = String(req.query.sig ?? '');
+        assertValidStagingKey(key);
+        if (!verifySignature('PUT', key, expires, sig)) throw forbidden('Invalid or expired upload URL');
+        if (!Buffer.isBuffer(req.body) || req.body.length === 0) throw badRequest('Send the PDF as the request body');
+        if (req.body.subarray(0, 4).toString() !== '%PDF') throw badRequest('File is not a valid PDF');
+        saveStagedFileOnce(key, req.body);
+        res.status(200).json({ ok: true });
+      })
     );
-    if (!row?.resume_key) throw notFound('No resume uploaded');
-    res.json({ url: createSignedUrl('GET', row.resume_key, 120) });
-  })
-);
+  }
 
-router.get(
-  '/local',
-  asyncHandler(async (req, res) => {
-    const key = String(req.query.key ?? '');
-    assertValidKey(key);
-    if (!verifySignature('GET', key, Number(req.query.expires), String(req.query.sig ?? ''))) {
-      throw forbidden('Invalid or expired download URL');
-    }
-    const p = filePathFor(key);
-    if (!fs.existsSync(p)) throw notFound('File not found');
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', 'inline; filename="resume.pdf"');
-    fs.createReadStream(p).pipe(res);
-  })
-);
+  /* ---- Step 3 (student): verify & atomically promote staged PDF to an immutable confirmed key,
+          then link it to student_profiles under FOR UPDATE. Superseded confirmed PDFs are retained
+          conservatively so in-flight signed URLs and historical snapshots never break. ---- */
+  router.post(
+    '/resume/confirm',
+    authenticate,
+    requireRole('student'),
+    asyncHandler(async (req, res) => {
+      const user = currentUser(req);
+      const { key } = parse(z.object({ key: z.string() }), req.body);
 
-export default router;
+      let confirmedKey: string;
+      if (isStagedResumeKey(key)) {
+        if (!key.startsWith(`staging/resumes/${user.id}/`)) throw forbidden('Not your upload');
+        confirmedKey = await promoteStagedPdf(key, newResumeKey(user.id));
+      } else if (isConfirmedResumeKey(key)) {
+        if (!key.startsWith(`resumes/${user.id}/`)) throw forbidden('Not your upload');
+        if (!(await confirmedFileExists(key))) throw badRequest('File was not uploaded');
+        confirmedKey = key;
+      } else {
+        throw badRequest('Invalid resume file key');
+      }
+
+      await withTx(async (db) => {
+        const { rows: existing } = await db.query<{ resume_key: string | null }>(
+          `SELECT resume_key FROM student_profiles WHERE user_id = $1 FOR UPDATE`,
+          [user.id]
+        );
+        if (!existing[0]) throw notFound('Profile not found');
+
+        await db.query(
+          `UPDATE student_profiles SET resume_key = $2, updated_at = now() WHERE user_id = $1`,
+          [user.id, confirmedKey]
+        );
+      });
+
+      res.json({ ok: true, key: confirmedKey });
+    })
+  );
+
+  /* ---- Download: authorised users get a short-lived signed GET URL.
+          When `?applicationId=<uuid>` is supplied, `applications.resume_key` is the
+          authoritative snapshot (no fallback to student_profiles.resume_key). ---- */
+  router.get(
+    '/resume/:studentId/url',
+    authenticate,
+    asyncHandler(async (req, res) => {
+      const user = currentUser(req);
+      const studentId = parseUuid(req.params.studentId, 'student ID');
+      const rawAppId =
+        typeof req.query.applicationId === 'string' && req.query.applicationId !== ''
+          ? req.query.applicationId
+          : undefined;
+
+      if (rawAppId) {
+        const applicationId = parseUuid(rawAppId, 'application ID');
+        const appRow = await queryOne<{ student_id: string; company_id: string; resume_key: string | null }>(
+          `SELECT a.student_id, j.company_id, a.resume_key
+             FROM applications a
+             JOIN jobs j ON j.id = a.job_id
+            WHERE a.id = $1 AND a.student_id = $2`,
+          [applicationId, studentId]
+        );
+        if (!appRow) throw notFound('Application not found');
+        if (user.role === 'student' && user.id !== appRow.student_id) throw forbidden();
+        if (user.role === 'recruiter' && user.companyId !== appRow.company_id) {
+          throw forbidden('This application does not belong to your company');
+        }
+        if (!appRow.resume_key) {
+          throw notFound('No resume was submitted with this application');
+        }
+        return res.json({ url: await createSignedDownloadUrl(appRow.resume_key, 120) });
+      }
+
+      if (user.role === 'student' && user.id !== studentId) throw forbidden();
+      if (user.role === 'recruiter') {
+        // Recruiters may only see resumes of students who applied to their company's jobs.
+        const link = await queryOne(
+          `SELECT 1 FROM applications a JOIN jobs j ON j.id = a.job_id
+            WHERE a.student_id = $1 AND j.company_id = $2 LIMIT 1`,
+          [studentId, user.companyId]
+        );
+        if (!link) throw forbidden('This student has not applied to your company');
+      }
+
+      const row = await queryOne<{ resume_key: string | null }>(
+        `SELECT resume_key FROM student_profiles WHERE user_id = $1`,
+        [studentId]
+      );
+      if (!row?.resume_key) throw notFound('No resume uploaded');
+      res.json({ url: await createSignedDownloadUrl(row.resume_key, 120) });
+    })
+  );
+
+  /* ---- JD PDF Download: separate authorization rules from student resumes.
+          - admin: any job
+          - recruiter: own company's jobs only
+          - student: open jobs OR jobs the student has already applied to ---- */
+  router.get(
+    '/jd/:jobId/url',
+    authenticate,
+    asyncHandler(async (req, res) => {
+      const user = currentUser(req);
+      const jobId = parseUuid(req.params.jobId, 'job ID');
+
+      const job = await queryOne<{ id: string; company_id: string; is_open: boolean; jd_key: string | null }>(
+        `SELECT id, company_id, is_open, jd_key FROM jobs WHERE id = $1`,
+        [jobId]
+      );
+      if (!job) throw notFound('Job not found');
+
+      if (user.role === 'recruiter' && job.company_id !== user.companyId) {
+        throw forbidden('This opportunity does not belong to your company');
+      }
+      if (user.role === 'student' && !job.is_open) {
+        const applied = await queryOne(
+          `SELECT 1 FROM applications WHERE job_id = $1 AND student_id = $2 LIMIT 1`,
+          [jobId, user.id]
+        );
+        if (!applied) throw forbidden('This opportunity is closed');
+      }
+
+      if (!job.jd_key) throw notFound('No job description PDF attached');
+      if (!(await confirmedFileExists(job.jd_key))) throw notFound('Job description file not found');
+      res.json({ url: await createSignedDownloadUrl(job.jd_key, 120) });
+    })
+  );
+
+  if (env.STORAGE_PROVIDER === 'local') {
+    router.get(
+      '/local',
+      asyncHandler(async (req, res, next) => {
+        const key = String(req.query.key ?? '');
+        assertValidConfirmedKey(key);
+        if (!verifySignature('GET', key, Number(req.query.expires), String(req.query.sig ?? ''))) {
+          throw forbidden('Invalid or expired download URL');
+        }
+        const p = filePathFor(key);
+        if (!fs.existsSync(p)) throw notFound('File not found');
+        const filename = isJdKey(key) ? 'job-description.pdf' : 'resume.pdf';
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        const stream = fs.createReadStream(p);
+        stream.on('error', next);
+        stream.pipe(res);
+      })
+    );
+  }
+
+  return router;
+}
+
+export default createUploadRouter();

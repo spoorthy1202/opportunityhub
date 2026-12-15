@@ -5,21 +5,46 @@ import LoginPage from './page';
 import { ApiError } from '@/lib/api';
 
 const replaceMock = vi.fn();
+let searchParamMode: string | null = null;
+
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ replace: replaceMock }),
+  useSearchParams: () => ({
+    get: (key: string) => (key === 'mode' ? searchParamMode : null),
+  }),
 }));
 
 const loginMock = vi.fn();
 const setSessionMock = vi.fn();
+const registerStudentMock = vi.fn();
+
 vi.mock('@/components/AuthProvider', () => ({
-  useAuth: () => ({ login: loginMock, setSession: setSessionMock }),
+  useAuth: () => ({ user: null, ready: true, login: loginMock, setSession: setSessionMock }),
 }));
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api')>();
+  return {
+    ...actual,
+    registerStudent: (...args: unknown[]) => registerStudentMock(...args),
+  };
+});
 
 describe('LoginPage', () => {
   beforeEach(() => {
+    searchParamMode = null;
     replaceMock.mockReset();
     loginMock.mockReset();
     setSessionMock.mockReset();
+    registerStudentMock.mockReset();
+  });
+
+  it('lists all five seeded demonstration accounts including ben@oh.dev', () => {
+    render(<LoginPage />);
+    for (const email of ['asha@oh.dev', 'ben@oh.dev', 'chitra@oh.dev', 'recruiter@oh.dev', 'admin@oh.dev']) {
+      expect(screen.getByText(email)).toBeInTheDocument();
+    }
+    expect(screen.getByText(/not production credentials/i)).toBeInTheDocument();
   });
 
   it('signs in a user and redirects to their role dashboard', async () => {
@@ -44,16 +69,42 @@ describe('LoginPage', () => {
     await user.type(screen.getByLabelText('Password'), 'wrongpass');
     await user.click(screen.getByRole('button', { name: 'Sign in' }));
 
-    expect(await screen.findByText('Invalid credentials')).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Invalid credentials');
   });
 
-  it('toggles into student registration mode with CGPA and branch fields', async () => {
+  it('toggles into student registration mode and validates fields matching backend rules', async () => {
     const user = userEvent.setup();
     render(<LoginPage />);
 
     await user.click(screen.getByText('New student? Register'));
-    expect(screen.getByText('Student registration')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Student registration' })).toBeInTheDocument();
     expect(screen.getByLabelText('Branch')).toBeInTheDocument();
     expect(screen.getByLabelText('CGPA')).toBeInTheDocument();
+
+    // Submit with invalid values -> inline errors shown, API not called
+    await user.type(screen.getByLabelText('Name'), 'A');
+    await user.type(screen.getByLabelText('Branch'), '   ');
+    await user.type(screen.getByLabelText('CGPA'), '12');
+    await user.type(screen.getByLabelText('Email'), 'not-an-email');
+    await user.type(screen.getByLabelText('Password'), 'short');
+    await user.click(screen.getByRole('button', { name: 'Create account' }));
+
+    expect(screen.getByText(/at least 2 characters/i)).toBeInTheDocument();
+    expect(screen.getByText(/between 0.00 and 10.00/i)).toBeInTheDocument();
+    expect(screen.getByText(/at least 8 characters/i)).toBeInTheDocument();
+    expect(registerStudentMock).not.toHaveBeenCalled();
+  });
+
+  it('opens in registration mode via ?mode=register and fills demo credentials on Fill click', async () => {
+    const user = userEvent.setup();
+    searchParamMode = 'register';
+    render(<LoginPage />);
+
+    expect(screen.getByRole('heading', { name: 'Student registration' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Fill demo credentials for ben@oh.dev' }));
+    expect(screen.getByLabelText('Email')).toHaveValue('ben@oh.dev');
+    expect(screen.getByLabelText('Password')).toHaveValue('Password@123');
+    expect(screen.getByRole('heading', { name: 'Sign in to continue' })).toBeInTheDocument();
   });
 });

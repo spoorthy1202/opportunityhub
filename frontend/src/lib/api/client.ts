@@ -1,31 +1,8 @@
+import type { AuthResponse, SessionUser } from '@/types/domain';
+
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
-
-export type Role = 'student' | 'recruiter' | 'admin';
-
-export interface SessionUser {
-  id: string;
-  name: string;
-  email: string;
-  role: Role;
-  companyId: string | null;
-}
-
-export interface AuthResponse {
-  accessToken: string;
-  user: SessionUser;
-}
-
-export interface PaginationMeta {
-  page: number;
-  limit: number;
-  total: number;
-  totalPages: number;
-}
-
-export interface PaginatedResponse<T> {
-  data: T[];
-  pagination: PaginationMeta;
-}
+export const CSRF_HEADER_NAME = 'X-Requested-With';
+export const CSRF_HEADER_VALUE = 'OpportunityHub';
 
 /**
  * Access tokens live strictly in memory (never localStorage), while the
@@ -46,14 +23,34 @@ export function clearSession() {
 }
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string, public details?: unknown) {
+  constructor(
+    public status: number,
+    message: string,
+    public details?: unknown,
+    public code?: string
+  ) {
     super(message);
   }
 }
 
+export function buildQueryString(params: Record<string, string | number | boolean | null | undefined>): string {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') {
+      qs.set(k, String(v));
+    }
+  }
+  const encoded = qs.toString();
+  return encoded ? `?${encoded}` : '';
+}
+
 let refreshing: Promise<AuthResponse | null> | null = null;
 
-/** Exchanges the httpOnly refresh cookie for a fresh access token + rotated cookie. */
+/**
+ * Exchanges the httpOnly refresh cookie for a fresh access token + rotated cookie.
+ * Concurrent same-tab callers share a single in-flight request so they do not
+ * race against the backend's strict single-use token rotation.
+ */
 export async function refreshSession(): Promise<AuthResponse | null> {
   if (refreshing) return refreshing;
   refreshing = (async () => {
@@ -61,6 +58,9 @@ export async function refreshSession(): Promise<AuthResponse | null> {
       const res = await fetch(`${API_URL}/auth/refresh`, {
         method: 'POST',
         credentials: 'include',
+        headers: {
+          [CSRF_HEADER_NAME]: CSRF_HEADER_VALUE,
+        },
       });
       if (!res.ok) {
         clearSession();
@@ -90,6 +90,9 @@ export async function api<T = any>(path: string, init: RequestInit & { json?: un
     const headers: Record<string, string> = { ...(init.headers as Record<string, string>) };
     if (init.json !== undefined) headers['Content-Type'] = 'application/json';
     if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
+    if (path.startsWith('/auth/logout') || path.startsWith('/auth/refresh')) {
+      headers[CSRF_HEADER_NAME] = CSRF_HEADER_VALUE;
+    }
     return fetch(`${API_URL}${path}`, {
       ...init,
       credentials: 'include',
@@ -101,45 +104,23 @@ export async function api<T = any>(path: string, init: RequestInit & { json?: un
   let res: Response;
   try {
     res = await run();
-  } catch {
+  } catch (err) {
+    if (init.signal?.aborted) throw err;
     throw new ApiError(0, `Unable to reach the API server at ${API_URL}. Ensure the backend is running.`);
   }
-  const isAuthEndpoint = path.startsWith('/auth/login') || path.startsWith('/auth/register') || path.startsWith('/auth/refresh');
+  const isAuthEndpoint =
+    path.startsWith('/auth/login') || path.startsWith('/auth/register') || path.startsWith('/auth/refresh');
   if (res.status === 401 && !isAuthEndpoint && (await refreshSession())) {
     try {
       res = await run();
-    } catch {
+    } catch (err) {
+      if (init.signal?.aborted) throw err;
       throw new ApiError(0, `Unable to reach the API server at ${API_URL}. Ensure the backend is running.`);
     }
   }
 
   if (res.status === 204) return undefined as T;
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(res.status, data.error ?? 'Request failed', data.details);
+  if (!res.ok) throw new ApiError(res.status, data.error ?? 'Request failed', data.details, data.code);
   return data as T;
-}
-
-export async function login(email: string, password: string) {
-  const res = await api<AuthResponse>('/auth/login', { method: 'POST', json: { email, password } });
-  setAccessToken(res.accessToken);
-  return res.user;
-}
-
-export async function logout() {
-  await api('/auth/logout', { method: 'POST' }).catch(() => {});
-  clearSession();
-}
-
-/** Resume upload via signed URL: sign -> PUT straight to storage -> confirm. */
-export async function uploadResume(file: File) {
-  if (file.type !== 'application/pdf') throw new ApiError(400, 'Resume must be a PDF');
-  const { key, uploadUrl } = await api<{ key: string; uploadUrl: string }>('/uploads/resume/sign', { method: 'POST' });
-  const put = await fetch(uploadUrl, { method: 'PUT', headers: { 'Content-Type': 'application/pdf' }, body: file });
-  if (!put.ok) throw new ApiError(put.status, (await put.json().catch(() => ({}))).error ?? 'Upload failed');
-  await api('/uploads/resume/confirm', { method: 'POST', json: { key } });
-}
-
-export async function openResume(studentId: string) {
-  const { url } = await api<{ url: string }>(`/uploads/resume/${studentId}/url`);
-  window.open(url, '_blank', 'noopener');
 }

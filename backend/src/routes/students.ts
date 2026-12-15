@@ -23,7 +23,7 @@ router.get(
 // Note: self-reported academic stats are a documented domain limitation;
 // production deployments should sync CGPA/backlogs from the university ERP.
 const updateSchema = z.object({
-  branch: z.string().min(1),
+  branch: z.string().trim().min(1),
   cgpa: z.number().min(0).max(10),
   backlogs: z.number().int().min(0),
 });

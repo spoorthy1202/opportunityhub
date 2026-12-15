@@ -25,8 +25,10 @@ services:
       NODE_ENV: development
       PORT: 4000
       DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-opportunityhub}
+      DATABASE_SSL: disable
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-local-dev-access-secret-change-me}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-local-dev-refresh-secret-change-me}
+      STORAGE_PROVIDER: local
       UPLOAD_SIGNING_SECRET: ${UPLOAD_SIGNING_SECRET:-local-dev-upload-secret-change-me}
       UPLOAD_DIR: /app/uploads
       PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:4000}
@@ -40,7 +42,7 @@ services:
     command: >
       sh -c "node dist/db/migrate.js && node dist/db/seed.js && node dist/server.js"
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:4000/health || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://localhost:4000/health/ready || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 10

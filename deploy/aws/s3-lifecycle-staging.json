@@ -1,0 +1,17 @@
+{
+  "Rules": [
+    {
+      "ID": "ExpireAbandonedStagingUploads",
+      "Filter": {
+        "Prefix": "staging/"
+      },
+      "Status": "Enabled",
+      "Expiration": {
+        "Days": 1
+      },
+      "AbortIncompleteMultipartUpload": {
+        "DaysAfterInitiation": 1
+      }
+    }
+  ]
+}

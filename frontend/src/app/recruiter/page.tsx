@@ -1,74 +1,70 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import RoleGuard from '@/components/RoleGuard';
-import StatusBadge, { NEXT_STATUSES } from '@/components/StatusBadge';
-import Pagination from '@/components/Pagination';
-import { DashboardSkeleton } from '@/components/Skeleton';
-import { ApiError, PaginatedResponse, PaginationMeta, api, openResume } from '@/lib/api';
+import { AlertBanner, DashboardSkeleton, EmptyState, Tabs } from '@/components/ui';
+import { RecruiterApplicantsPanel } from '@/features/recruiter/RecruiterApplicantsPanel';
+import { RecruiterOpportunitiesPanel } from '@/features/recruiter/RecruiterOpportunitiesPanel';
+import { RecruiterRoleFormModal } from '@/features/recruiter/RecruiterRoleFormModal';
+import { ApiError, getRecruiterAnalytics } from '@/lib/api';
+import type { JobFunnelStat, RecruiterAnalytics } from '@/types/domain';
 
-interface JobStat {
-  jobId: string;
-  title: string;
-  deadline: string;
-  eligible: number;
-  applied: number;
-  shortlisted: number;
-  interview: number;
-  selected: number;
-}
-interface Analytics {
-  totals: { eligible: number; applied: number; selected: number };
-  perJob: JobStat[];
-}
-interface Applicant {
-  id: string;
-  status: string;
-  studentId: string;
-  name: string;
-  email: string;
-  branch: string;
-  cgpa: number;
-  backlogs: number;
-}
+type RecruiterTab = 'opportunities' | 'applicants' | 'funnel';
 
-function Dashboard() {
-  const [data, setData] = useState<Analytics | null>(null);
+function RecruiterDashboard() {
+  const [activeTab, setActiveTab] = useState<RecruiterTab>('opportunities');
+  const [analytics, setAnalytics] = useState<RecruiterAnalytics | null>(null);
+  const [selectedJobId, setSelectedJobId] = useState<string>('');
+  const [createOpen, setCreateOpen] = useState(false);
+
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [selectedJob, setSelectedJob] = useState<JobStat | null>(null);
-  const [applicants, setApplicants] = useState<Applicant[]>([]);
-  const [appPage, setAppPage] = useState(1);
-  const [appMeta, setAppMeta] = useState<PaginationMeta | null>(null);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [refreshKey, setRefreshKey] = useState(0);
 
-  const load = useCallback(async () => setData(await api<Analytics>('/analytics/recruiter')), []);
-  const loadApplicants = useCallback(async (jobId: string, page = 1) => {
-    const res = await api<PaginatedResponse<Applicant>>(`/jobs/${jobId}/applications?page=${page}&limit=20`);
-    setApplicants(res.data);
-    setAppMeta(res.pagination);
-    setAppPage(page);
+  const loadAnalytics = useCallback(async () => {
+    setError('');
+    try {
+      const data = await getRecruiterAnalytics();
+      setAnalytics(data);
+      setSelectedJobId((prev) => {
+        if (prev && data.perJob.some((j) => j.jobId === prev)) return prev;
+        return data.perJob[0]?.jobId ?? '';
+      });
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Unable to load recruiter console.');
+    }
   }, []);
 
   useEffect(() => {
-    load()
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false));
-  }, [load]);
+    loadAnalytics().finally(() => setLoading(false));
+  }, [loadAnalytics]);
 
-  const guard = async (fn: () => Promise<unknown>) => {
-    setError('');
-    setBusy(true);
-    try {
-      await fn();
-    } catch (e) {
-      setError(e instanceof ApiError ? e.message : 'Something went wrong');
-    } finally {
-      setBusy(false);
+  const handleMutation = useCallback(
+    async (successText: string) => {
+      setNotice(successText);
+      await loadAnalytics();
+      setRefreshKey((k) => k + 1);
+    },
+    [loadAnalytics]
+  );
+
+  const funnelByJobId = useMemo(() => {
+    const map: Record<string, JobFunnelStat> = {};
+    for (const row of analytics?.perJob ?? []) {
+      map[row.jobId] = row;
     }
-  };
+    return map;
+  }, [analytics]);
 
-  if (loading && !data) return <DashboardSkeleton />;
+  function openApplicantsFor(jobId: string) {
+    setSelectedJobId(jobId);
+    setActiveTab('applicants');
+  }
+
+  if (loading && !analytics) return <DashboardSkeleton />;
+
+  const allJobs = analytics?.perJob ?? [];
 
   return (
     <>
@@ -76,230 +72,137 @@ function Dashboard() {
         <div>
           <h1 className="page-title">Recruiter Console</h1>
           <p className="page-subtitle">
-            Publish role criteria, inspect hiring funnel metrics, review resumes, and advance candidates.
+            Publish opportunities, manage availability, review submitted resumes, and progress candidates.
           </p>
         </div>
+        <button type="button" className="btn" onClick={() => setCreateOpen(true)}>
+          Post opportunity
+        </button>
       </div>
 
       {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
+        <div className="stack" style={{ gap: 10 }}>
+          <AlertBanner kind="error" message={error} onDismiss={() => setError('')} />
+          <div>
+            <button type="button" className="btn secondary sm" onClick={() => loadAnalytics()}>
+              Retry
+            </button>
+          </div>
+        </div>
       )}
 
-      {data && (
-        <section className="metrics-strip" aria-label="Recruiter totals">
+      {notice && <AlertBanner kind="success" message={notice} onDismiss={() => setNotice('')} />}
+
+      {analytics && (
+        <section className="metrics-strip" aria-label="Company recruitment summary">
           <div className="metric-cell">
-            <span className="metric-label">Active Roles</span>
-            <span className="metric-value">{data.perJob.length}</span>
+            <span className="metric-label">Company Roles</span>
+            <span className="metric-value">{allJobs.length}</span>
           </div>
           <div className="metric-cell">
-            <span className="metric-label">Eligible Pool</span>
-            <span className="metric-value">{data.totals.eligible}</span>
+            <span className="metric-label">Distinct Eligible Students</span>
+            <span className="metric-value">{analytics.totals.eligible}</span>
           </div>
           <div className="metric-cell">
-            <span className="metric-label">Applications</span>
-            <span className="metric-value">{data.totals.applied}</span>
+            <span className="metric-label">Applications (non-withdrawn)</span>
+            <span className="metric-value">{analytics.totals.applied}</span>
           </div>
           <div className="metric-cell">
             <span className="metric-label">Selected</span>
-            <span className="metric-value">{data.totals.selected}</span>
+            <span className="metric-value">{analytics.totals.selected}</span>
           </div>
         </section>
       )}
 
-      <section className="panel">
-        <div className="panel-header">
-          <h2 className="panel-title">Post a New Role</h2>
+      <Tabs
+        ariaLabel="Recruiter workspace sections"
+        active={activeTab}
+        onChange={setActiveTab}
+        items={[
+          { id: 'opportunities', label: 'Opportunities', count: allJobs.length },
+          { id: 'applicants', label: 'Applicants', count: analytics?.totals.applied },
+          { id: 'funnel', label: 'Funnel Overview' },
+        ]}
+      />
+
+      {activeTab === 'opportunities' && (
+        <div role="tabpanel" id="panel-opportunities" aria-labelledby="tab-opportunities">
+          <RecruiterOpportunitiesPanel
+            funnelByJobId={funnelByJobId}
+            refreshKey={refreshKey}
+            onSelectApplicants={openApplicantsFor}
+            onStatusToggled={handleMutation}
+            onOpenCreate={() => setCreateOpen(true)}
+          />
         </div>
-        <div className="panel-body">
-          <form
-            className="form-grid"
-            onSubmit={(e) => {
-              e.preventDefault();
-              const form = e.currentTarget;
-              const f = new FormData(form);
-              guard(async () => {
-                await api('/jobs', {
-                  method: 'POST',
-                  json: {
-                    title: f.get('title'),
-                    description: f.get('description'),
-                    type: f.get('type'),
-                    minCgpa: Number(f.get('minCgpa')),
-                    maxBacklogs: Number(f.get('maxBacklogs')),
-                    allowedBranches: String(f.get('branches') || '')
-                      .split(',')
-                      .map((s) => s.trim())
-                      .filter(Boolean),
-                    deadline: new Date(String(f.get('deadline'))).toISOString(),
-                  },
-                });
-                form.reset();
-                await load();
-              });
-            }}
-          >
-            <label>
-              Title
-              <input name="title" placeholder="Software Engineer" required />
-            </label>
-            <label>
-              Type
-              <select name="type">
-                <option value="placement">Placement</option>
-                <option value="internship">Internship</option>
-              </select>
-            </label>
-            <label>
-              Min CGPA
-              <input name="minCgpa" type="number" step="0.01" min="0" max="10" defaultValue={6} required />
-            </label>
-            <label>
-              Max backlogs
-              <input name="maxBacklogs" type="number" min="0" defaultValue={0} required />
-            </label>
-            <label>
-              Branches (comma-separated, blank = all)
-              <input name="branches" placeholder="CSE, ISE" />
-            </label>
-            <label>
-              Deadline
-              <input name="deadline" type="datetime-local" required />
-            </label>
-            <label style={{ gridColumn: '1 / -1' }}>
-              Description
-              <textarea name="description" rows={2} placeholder="Team, responsibilities, and location" />
-            </label>
-            <div>
-              <button className="btn" disabled={busy}>
-                Post job
-              </button>
+      )}
+
+      {activeTab === 'applicants' && (
+        <div role="tabpanel" id="panel-applicants" aria-labelledby="tab-applicants">
+          <RecruiterApplicantsPanel
+            allJobs={allJobs}
+            selectedJobId={selectedJobId}
+            onChangeSelectedJob={setSelectedJobId}
+            refreshKey={refreshKey}
+            onStatusChanged={handleMutation}
+          />
+        </div>
+      )}
+
+      {activeTab === 'funnel' && (
+        <div role="tabpanel" id="panel-funnel" aria-labelledby="tab-funnel">
+          <section className="panel" aria-labelledby="recruiter-funnel-heading">
+            <div className="panel-header">
+              <h2 id="recruiter-funnel-heading" className="panel-title">
+                Company Hiring Funnel
+              </h2>
+              <span className="muted mono">{allJobs.length} roles</span>
             </div>
-          </form>
-        </div>
-      </section>
-
-      <section className="panel">
-        <div className="panel-header">
-          <h2 className="panel-title">Roles &amp; Funnel</h2>
-          <span className="muted mono">{data?.perJob.length ?? 0} roles</span>
-        </div>
-        <div className="panel-body-flush table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Role</th>
-                <th className="num">Eligible</th>
-                <th className="num">Applied</th>
-                <th className="num">Shortlisted</th>
-                <th className="num">Interview</th>
-                <th className="num">Selected</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {data?.perJob.map((j) => (
-                <tr key={j.jobId}>
-                  <td>
-                    <strong>{j.title}</strong>
-                  </td>
-                  <td className="num">{j.eligible}</td>
-                  <td className="num">{j.applied}</td>
-                  <td className="num">{j.shortlisted}</td>
-                  <td className="num">{j.interview}</td>
-                  <td className="num">{j.selected}</td>
-                  <td style={{ textAlign: 'right' }}>
-                    <button
-                      className="btn secondary sm"
-                      onClick={() =>
-                        guard(async () => {
-                          setSelectedJob(j);
-                          await loadApplicants(j.jobId, 1);
-                        })
-                      }
-                    >
-                      Applicants
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      {selectedJob && (
-        <section className="panel">
-          <div className="panel-header">
-            <h2 className="panel-title">Applicants: {selectedJob.title}</h2>
-            <span className="muted mono">{appMeta?.total ?? applicants.length} candidates</span>
-          </div>
-          <div className="panel-body-flush">
-            {applicants.length === 0 ? (
-              <div className="panel-body">
-                <p className="muted" style={{ margin: 0 }}>
-                  No applications received for this role yet.
-                </p>
-              </div>
+            {allJobs.length === 0 ? (
+              <EmptyState
+                title="No roles to report yet"
+                description="Post an opportunity to track eligible pool and stage conversion."
+                action={
+                  <button type="button" className="btn sm" onClick={() => setCreateOpen(true)}>
+                    Post opportunity
+                  </button>
+                }
+              />
             ) : (
-              <div className="table-wrap">
+              <div className="panel-body-flush table-wrap">
                 <table>
                   <thead>
                     <tr>
-                      <th>Candidate</th>
-                      <th>Branch</th>
-                      <th className="num">CGPA</th>
-                      <th className="num">Backlogs</th>
-                      <th>Status</th>
-                      <th>Resume</th>
-                      <th>Next Stage</th>
+                      <th>Role</th>
+                      <th>Deadline</th>
+                      <th className="num">Eligible</th>
+                      <th className="num">Applied</th>
+                      <th className="num">Shortlisted</th>
+                      <th className="num">Interview</th>
+                      <th className="num">Selected</th>
+                      <th></th>
                     </tr>
                   </thead>
                   <tbody>
-                    {applicants.map((a) => (
-                      <tr key={a.id}>
+                    {allJobs.map((j) => (
+                      <tr key={j.jobId}>
                         <td>
-                          <strong>{a.name}</strong>
-                          <div className="muted" style={{ fontSize: 12 }}>
-                            {a.email}
-                          </div>
+                          <strong>{j.title}</strong>
                         </td>
-                        <td className="mono">{a.branch}</td>
-                        <td className="num">{a.cgpa.toFixed(2)}</td>
-                        <td className="num">{a.backlogs}</td>
-                        <td>
-                          <StatusBadge status={a.status} />
-                        </td>
-                        <td>
+                        <td className="mono muted">{new Date(j.deadline).toLocaleDateString()}</td>
+                        <td className="num">{j.eligible}</td>
+                        <td className="num">{j.applied}</td>
+                        <td className="num">{j.shortlisted}</td>
+                        <td className="num">{j.interview}</td>
+                        <td className="num">{j.selected}</td>
+                        <td style={{ textAlign: 'right' }}>
                           <button
+                            type="button"
                             className="btn secondary sm"
-                            onClick={() => guard(() => openResume(a.studentId))}
+                            onClick={() => openApplicantsFor(j.jobId)}
                           >
-                            View PDF
+                            Applicants
                           </button>
-                        </td>
-                        <td>
-                          <div className="row">
-                            {NEXT_STATUSES[a.status]?.map((s) => (
-                              <button
-                                key={s}
-                                disabled={busy}
-                                className={s === 'rejected' ? 'btn danger sm' : 'btn sm'}
-                                onClick={() =>
-                                  guard(async () => {
-                                    await api(`/applications/${a.id}/status`, {
-                                      method: 'PATCH',
-                                      json: { status: s },
-                                    });
-                                    await Promise.all([loadApplicants(selectedJob.jobId, appPage), load()]);
-                                  })
-                                }
-                              >
-                                {s}
-                              </button>
-                            ))}
-                          </div>
                         </td>
                       </tr>
                     ))}
@@ -307,13 +210,15 @@ function Dashboard() {
                 </table>
               </div>
             )}
-          </div>
-          <Pagination
-            pagination={appMeta}
-            onPageChange={(p) => guard(() => loadApplicants(selectedJob.jobId, p))}
-          />
-        </section>
+          </section>
+        </div>
       )}
+
+      <RecruiterRoleFormModal
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        onCreated={(title) => handleMutation(`Published opportunity: ${title}.`)}
+      />
     </>
   );
 }
@@ -321,7 +226,7 @@ function Dashboard() {
 export default function RecruiterPage() {
   return (
     <RoleGuard role="recruiter">
-      <Dashboard />
+      <RecruiterDashboard />
     </RoleGuard>
   );
 }

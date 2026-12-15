@@ -13,6 +13,10 @@ DO $$ BEGIN
     ('applied', 'shortlisted', 'interview', 'selected', 'rejected', 'withdrawn');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
+DO $$ BEGIN
+  CREATE TYPE role_preference_mode AS ENUM ('none', 'single', 'ranked_two');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
 CREATE TABLE IF NOT EXISTS companies (
   id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   name       text NOT NULL UNIQUE,
@@ -84,9 +88,157 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE INDEX IF NOT EXISTS idx_jobs_company       ON jobs(company_id);
-CREATE INDEX IF NOT EXISTS idx_apps_job           ON applications(job_id);
-CREATE INDEX IF NOT EXISTS idx_apps_student       ON applications(student_id);
-CREATE INDEX IF NOT EXISTS idx_apps_status        ON applications(status);
-CREATE INDEX IF NOT EXISTS idx_events_application ON application_events(application_id);
-CREATE INDEX IF NOT EXISTS idx_refresh_user       ON refresh_tokens(user_id);
+-- Idempotent domain integrity constraints (scoped to target tables via conrelid)
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conname = 'chk_users_recruiter_company' AND conrelid = 'users'::regclass
+  ) THEN
+    ALTER TABLE users
+      ADD CONSTRAINT chk_users_recruiter_company
+      CHECK ((role = 'recruiter' AND company_id IS NOT NULL) OR (role <> 'recruiter' AND company_id IS NULL));
+  END IF;
+END $$;
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conname = 'chk_jobs_min_cgpa' AND conrelid = 'jobs'::regclass
+  ) THEN
+    ALTER TABLE jobs
+      ADD CONSTRAINT chk_jobs_min_cgpa
+      CHECK (min_cgpa >= 0 AND min_cgpa <= 10);
+  END IF;
+END $$;
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conname = 'chk_jobs_max_backlogs' AND conrelid = 'jobs'::regclass
+  ) THEN
+    ALTER TABLE jobs
+      ADD CONSTRAINT chk_jobs_max_backlogs
+      CHECK (max_backlogs >= 0);
+  END IF;
+END $$;
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conname = 'chk_events_override_note' AND conrelid = 'application_events'::regclass
+  ) THEN
+    ALTER TABLE application_events
+      ADD CONSTRAINT chk_events_override_note
+      CHECK (NOT is_override OR length(btrim(coalesce(note, ''))) > 0);
+  END IF;
+END $$;
+
+-- Phase 4E: Placement Drive Enhancements (non-destructive, idempotent)
+ALTER TABLE jobs
+  ADD COLUMN IF NOT EXISTS preference_mode role_preference_mode NOT NULL DEFAULT 'none';
+ALTER TABLE jobs
+  ADD COLUMN IF NOT EXISTS jd_key text;
+
+CREATE TABLE IF NOT EXISTS job_profiles (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  job_id       uuid NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  title        text NOT NULL CHECK (length(btrim(title)) >= 2),
+  compensation text,
+  description  text NOT NULL DEFAULT '',
+  sort_order   integer NOT NULL DEFAULT 0 CHECK (sort_order >= 0),
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  updated_at   timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (id, job_id)
+);
+
+CREATE TABLE IF NOT EXISTS job_rounds (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  job_id       uuid NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  name         text NOT NULL CHECK (length(btrim(name)) >= 2),
+  scheduled_at timestamptz,
+  details      text NOT NULL DEFAULT '',
+  sort_order   integer NOT NULL DEFAULT 0 CHECK (sort_order >= 0),
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  updated_at   timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE applications
+  ADD COLUMN IF NOT EXISTS first_preference_profile_id uuid;
+ALTER TABLE applications
+  ADD COLUMN IF NOT EXISTS second_preference_profile_id uuid;
+ALTER TABLE applications
+  ADD COLUMN IF NOT EXISTS first_preference_title_snapshot text;
+ALTER TABLE applications
+  ADD COLUMN IF NOT EXISTS second_preference_title_snapshot text;
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conname = 'fk_apps_first_pref_profile' AND conrelid = 'applications'::regclass
+  ) THEN
+    ALTER TABLE applications
+      ADD CONSTRAINT fk_apps_first_pref_profile
+      FOREIGN KEY (first_preference_profile_id, job_id)
+      REFERENCES job_profiles (id, job_id)
+      ON DELETE RESTRICT;
+  END IF;
+END $$;
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conname = 'fk_apps_second_pref_profile' AND conrelid = 'applications'::regclass
+  ) THEN
+    ALTER TABLE applications
+      ADD CONSTRAINT fk_apps_second_pref_profile
+      FOREIGN KEY (second_preference_profile_id, job_id)
+      REFERENCES job_profiles (id, job_id)
+      ON DELETE RESTRICT;
+  END IF;
+END $$;
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conname = 'chk_apps_distinct_preferences' AND conrelid = 'applications'::regclass
+  ) THEN
+    ALTER TABLE applications
+      ADD CONSTRAINT chk_apps_distinct_preferences
+      CHECK (
+        first_preference_profile_id IS NULL
+        OR second_preference_profile_id IS NULL
+        OR first_preference_profile_id <> second_preference_profile_id
+      );
+  END IF;
+END $$;
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conname = 'chk_apps_second_requires_first' AND conrelid = 'applications'::regclass
+  ) THEN
+    ALTER TABLE applications
+      ADD CONSTRAINT chk_apps_second_requires_first
+      CHECK (
+        second_preference_profile_id IS NULL
+        OR first_preference_profile_id IS NOT NULL
+      );
+  END IF;
+END $$;
+
+-- Indexes
+CREATE INDEX IF NOT EXISTS idx_jobs_company        ON jobs(company_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_open_deadline  ON jobs(is_open, deadline);
+CREATE INDEX IF NOT EXISTS idx_job_profiles_job    ON job_profiles(job_id, sort_order, id);
+CREATE INDEX IF NOT EXISTS idx_job_rounds_job      ON job_rounds(job_id, sort_order, id);
+CREATE INDEX IF NOT EXISTS idx_apps_job            ON applications(job_id);
+CREATE INDEX IF NOT EXISTS idx_apps_student        ON applications(student_id);
+CREATE INDEX IF NOT EXISTS idx_apps_status         ON applications(status);
+CREATE INDEX IF NOT EXISTS idx_apps_updated_at     ON applications(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_apps_resume_key     ON applications(resume_key) WHERE resume_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_apps_first_pref     ON applications(first_preference_profile_id) WHERE first_preference_profile_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_apps_second_pref    ON applications(second_preference_profile_id) WHERE second_preference_profile_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_events_application  ON application_events(application_id);
+CREATE INDEX IF NOT EXISTS idx_events_overrides    ON application_events(created_at DESC) WHERE is_override = true;
+CREATE INDEX IF NOT EXISTS idx_refresh_user        ON refresh_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_refresh_expires     ON refresh_tokens(expires_at);

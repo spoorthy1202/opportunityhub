@@ -717,3 +717,1386 @@ test('8. Eligibility parity: SQL analytics counts match evaluateEligibility() ac
     );
   }
 });
+
+test('9. Concurrent refresh-token rotation: atomic FOR UPDATE + committed family-wide revocation', async () => {
+  await resetDb();
+
+  const reg = await request(app).post('/auth/register').send({
+    name: 'Concurrent Student',
+    email: 'race-refresh@test.dev',
+    password: 'Password@123',
+    branch: 'CSE',
+    cgpa: 8.5,
+    backlogs: 0,
+  });
+  assert.equal(reg.status, 201);
+  const userId = reg.body.user.id as string;
+  const initialCookie = cookieHeader(reg);
+
+  // Fire 5 simultaneous /auth/refresh requests presenting the same refresh cookie.
+  // Row-level FOR UPDATE serializes them: exactly one succeeds (200), four fail (401).
+  const results = await Promise.all(
+    Array.from({ length: 5 }, () => request(app).post('/auth/refresh').set('Cookie', initialCookie))
+  );
+  const statuses = results.map((r) => r.status).sort();
+  assert.deepEqual(statuses, [200, 401, 401, 401, 401]);
+
+  const winner = results.find((r) => r.status === 200)!;
+  const winnerNewCookie = cookieHeader(winner);
+  assert.ok(winnerNewCookie && winnerNewCookie !== initialCookie);
+
+  // Fail-closed security invariant: the duplicate concurrent requests observed the
+  // presented token as already revoked, committed family-wide revocation for the user,
+  // and therefore the winner's newly issued refresh token is now revoked in PostgreSQL.
+  const { rows: activeRows } = await pool.query(
+    `SELECT COUNT(*)::int AS active FROM refresh_tokens WHERE user_id = $1 AND revoked = false`,
+    [userId]
+  );
+  assert.equal(activeRows[0].active, 0, 'Family-wide revocation must be committed and not rolled back');
+
+  const followUp = await request(app).post('/auth/refresh').set('Cookie', winnerNewCookie);
+  assert.equal(followUp.status, 401);
+  assert.match(followUp.body.error, /reuse/i);
+});
+
+test('10. CSRF protection on cookie-authenticated auth routes (/auth/refresh and /auth/logout)', async () => {
+  await resetDb();
+
+  const reg = await request(app).post('/auth/register').send({
+    name: 'CSRF Test User',
+    email: 'csrf@test.dev',
+    password: 'Password@123',
+    branch: 'CSE',
+    cgpa: 8.0,
+    backlogs: 0,
+  });
+  assert.equal(reg.status, 201);
+  const userCookie = cookieHeader(reg);
+
+  // Untrusted Origin is rejected even when custom X-Requested-With header is sent.
+  const evilOriginRefresh = await request(app)
+    .post('/auth/refresh')
+    .set('Cookie', userCookie)
+    .set('Origin', 'https://evil.example')
+    .set('X-Requested-With', 'OpportunityHub');
+  assert.equal(evilOriginRefresh.status, 403);
+
+  const evilOriginLogout = await request(app)
+    .post('/auth/logout')
+    .set('Cookie', userCookie)
+    .set('Origin', 'https://evil.example')
+    .set('X-Requested-With', 'OpportunityHub');
+  assert.equal(evilOriginLogout.status, 403);
+
+  // Untrusted Referer (including prefix-spoofed domain) is rejected.
+  const evilReferer = await request(app)
+    .post('/auth/refresh')
+    .set('Cookie', userCookie)
+    .set('Referer', 'http://localhost:3000.evil.example/page')
+    .set('X-Requested-With', 'OpportunityHub');
+  assert.equal(evilReferer.status, 403);
+
+  // Production strict mode rejects requests with neither Origin nor Referer unless X-Requested-With matches.
+  const prodApp = createApp({
+    authRateLimit: { max: 1000, windowMs: 60_000 },
+    csrf: { trustedOrigin: 'http://localhost:3000', enforceHeaderWithoutOrigin: true },
+  });
+
+  const missingHeader = await request(prodApp).post('/auth/refresh').set('Cookie', userCookie);
+  assert.equal(missingHeader.status, 403);
+
+  // Trusted Origin succeeds and rotates the cookie cleanly.
+  const trustedRefresh = await request(prodApp)
+    .post('/auth/refresh')
+    .set('Cookie', userCookie)
+    .set('Origin', 'http://localhost:3000');
+  assert.equal(trustedRefresh.status, 200);
+  const rotatedCookie = cookieHeader(trustedRefresh);
+
+  // Headerless Origin/Referer in production mode succeeds when valid X-Requested-With is provided.
+  const headerFallbackLogout = await request(prodApp)
+    .post('/auth/logout')
+    .set('Cookie', rotatedCookie)
+    .set('X-Requested-With', 'OpportunityHub');
+  assert.equal(headerFallbackLogout.status, 204);
+});
+
+test('11. UUID param validation (400 INVALID_ID), error codes, and empty PATCH rejection', async () => {
+  await resetDb();
+  const admin = await seedAdmin();
+  const adminAuth = await loginAs(admin.email, admin.password);
+
+  await request(app)
+    .post('/admin/recruiters')
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ name: 'Rita', email: 'rita@acme.dev', password: 'Password@123', companyName: 'Acme' });
+  const rec = await loginAs('rita@acme.dev');
+
+  const stu = await request(app).post('/auth/register').send({
+    name: 'Asha',
+    email: 'uuid-test@s.dev',
+    password: 'Password@123',
+    branch: 'CSE',
+    cgpa: 8.5,
+    backlogs: 0,
+  });
+
+  // Malformed UUID path parameters return 400 INVALID_ID (never 500)
+  for (const res of [
+    await request(app).patch('/jobs/not-a-uuid').set('Authorization', `Bearer ${rec.token}`).send({ isOpen: false }),
+    await request(app).post('/jobs/not-a-uuid/apply').set('Authorization', `Bearer ${stu.body.accessToken}`),
+    await request(app).get('/jobs/not-a-uuid/eligibility').set('Authorization', `Bearer ${stu.body.accessToken}`),
+    await request(app).get('/jobs/not-a-uuid/applications').set('Authorization', `Bearer ${rec.token}`),
+    await request(app).patch('/applications/not-a-uuid/status').set('Authorization', `Bearer ${rec.token}`).send({ status: 'shortlisted' }),
+    await request(app).get('/applications/not-a-uuid/history').set('Authorization', `Bearer ${rec.token}`),
+    await request(app).get('/uploads/resume/not-a-uuid/url').set('Authorization', `Bearer ${rec.token}`),
+  ]) {
+    assert.equal(res.status, 400);
+    assert.equal(res.body.code, 'INVALID_ID');
+  }
+
+  // Empty PATCH /jobs/:id body rejected with 400 VALIDATION_ERROR
+  const jobId = (
+    await request(app).post('/jobs').set('Authorization', `Bearer ${rec.token}`).send({
+      title: 'SWE',
+      type: 'placement',
+      minCgpa: 7,
+      maxBacklogs: 0,
+      allowedBranches: [],
+      deadline: futureIso(5),
+    })
+  ).body.id as string;
+
+  const emptyPatch = await request(app).patch(`/jobs/${jobId}`).set('Authorization', `Bearer ${rec.token}`).send({});
+  assert.equal(emptyPatch.status, 400);
+  assert.equal(emptyPatch.body.code, 'VALIDATION_ERROR');
+});
+
+test('12. Admin override:true always requires a non-empty audit note even on graph-valid transitions', async () => {
+  await resetDb();
+  const admin = await seedAdmin();
+  const adminAuth = await loginAs(admin.email, admin.password);
+
+  await request(app)
+    .post('/admin/recruiters')
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ name: 'Rita', email: 'rita@acme.dev', password: 'Password@123', companyName: 'Acme' });
+  const rec = await loginAs('rita@acme.dev');
+
+  const jobId = (
+    await request(app).post('/jobs').set('Authorization', `Bearer ${rec.token}`).send({
+      title: 'Core Eng',
+      type: 'placement',
+      minCgpa: 7.0,
+      maxBacklogs: 0,
+      allowedBranches: ['CSE'],
+      deadline: futureIso(5),
+    })
+  ).body.id as string;
+
+  const stu = await request(app).post('/auth/register').send({
+    name: 'Note Check',
+    email: 'note@s.dev',
+    password: 'Password@123',
+    branch: 'CSE',
+    cgpa: 8.2,
+    backlogs: 0,
+  });
+  await uploadResumeFor(stu.body.accessToken);
+  const appId = (
+    await request(app).post(`/jobs/${jobId}/apply`).set('Authorization', `Bearer ${stu.body.accessToken}`)
+  ).body.id as string;
+
+  // applied -> shortlisted is a normal graph-valid edge, but passing override: true without note must fail (400)
+  const missingNote = await request(app)
+    .patch(`/applications/${appId}/status`)
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ status: 'shortlisted', override: true });
+  assert.equal(missingNote.status, 400);
+
+  const blankNote = await request(app)
+    .patch(`/applications/${appId}/status`)
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ status: 'shortlisted', override: true, note: '   ' });
+  assert.equal(blankNote.status, 400);
+
+  const validNote = await request(app)
+    .patch(`/applications/${appId}/status`)
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ status: 'shortlisted', override: true, note: 'Verified committee fast-track' });
+  assert.equal(validNote.status, 200);
+  assert.equal(validNote.body.override, true);
+});
+
+test('13. Authoritative application resume snapshot (no profile fallback) and safe file cleanup', async () => {
+  await resetDb();
+  const admin = await seedAdmin();
+  const adminAuth = await loginAs(admin.email, admin.password);
+
+  await request(app)
+    .post('/admin/recruiters')
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ name: 'Rita', email: 'rita@acme.dev', password: 'Password@123', companyName: 'Acme' });
+  const rec = await loginAs('rita@acme.dev');
+
+  const jobA = (
+    await request(app).post('/jobs').set('Authorization', `Bearer ${rec.token}`).send({
+      title: 'Role A',
+      type: 'placement',
+      minCgpa: 6.0,
+      maxBacklogs: 1,
+      allowedBranches: [],
+      deadline: futureIso(5),
+    })
+  ).body.id as string;
+
+  const jobB = (
+    await request(app).post('/jobs').set('Authorization', `Bearer ${rec.token}`).send({
+      title: 'Role B',
+      type: 'placement',
+      minCgpa: 6.0,
+      maxBacklogs: 1,
+      allowedBranches: [],
+      deadline: futureIso(5),
+    })
+  ).body.id as string;
+
+  const stu = await request(app).post('/auth/register').send({
+    name: 'Snapshot Student',
+    email: 'snap@s.dev',
+    password: 'Password@123',
+    branch: 'CSE',
+    cgpa: 8.6,
+    backlogs: 0,
+  });
+  const stuId = stu.body.user.id as string;
+  const stuToken = stu.body.accessToken as string;
+
+  async function uploadPdfContent(token: string, marker: string) {
+    const signRes = await request(app).post('/uploads/resume/sign').set('Authorization', `Bearer ${token}`);
+    assert.equal(signRes.status, 200);
+    const uploadPath = new URL(signRes.body.uploadUrl).pathname + new URL(signRes.body.uploadUrl).search;
+    const putRes = await request(app)
+      .put(uploadPath)
+      .set('Content-Type', 'application/pdf')
+      .send(Buffer.from(`%PDF-1.4\n%${marker}\n`));
+    assert.equal(putRes.status, 200);
+
+    // Reusing the same upload URL MUST be rejected (409) to prevent post-upload overwrite
+    const reusePut = await request(app)
+      .put(uploadPath)
+      .set('Content-Type', 'application/pdf')
+      .send(Buffer.from(`%PDF-1.4\n%TAMPERED_${marker}\n`));
+    assert.equal(reusePut.status, 409);
+
+    const confirmRes = await request(app)
+      .post('/uploads/resume/confirm')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ key: signRes.body.key });
+    assert.equal(confirmRes.status, 200);
+    assert.notEqual(confirmRes.body.key, signRes.body.key, 'Confirm must promote staging key to a distinct immutable confirmed key');
+    return confirmRes.body.key as string;
+  }
+
+  // 1. Admin adds student to Role A BEFORE student has uploaded any resume -> applications.resume_key is NULL.
+  const appNoResume = (
+    await request(app)
+      .post('/applications/override')
+      .set('Authorization', `Bearer ${adminAuth.token}`)
+      .send({ jobId: jobA, studentId: stuId, note: 'Added before resume upload' })
+  ).body.id as string;
+
+  // 2. Student uploads Resume V1 to profile.
+  const keyV1 = await uploadPdfContent(stuToken, 'RESUME_V1');
+
+  // Role A applicant list reports hasResume: false (authoritative snapshot, not profile!)
+  const jobAApps = await request(app).get(`/jobs/${jobA}/applications`).set('Authorization', `Bearer ${rec.token}`);
+  assert.equal(jobAApps.status, 200);
+  assert.equal(jobAApps.body.data[0].hasResume, false);
+
+  // Requesting Role A's application snapshot returns 404 (NO fallback to student_profiles.resume_key!).
+  const snapMissing = await request(app)
+    .get(`/uploads/resume/${stuId}/url?applicationId=${appNoResume}`)
+    .set('Authorization', `Bearer ${rec.token}`);
+  assert.equal(snapMissing.status, 404);
+  assert.match(snapMissing.body.error, /no resume was submitted with this application/i);
+
+  // 3. Student applies to Role B with Resume V1 snapshotted.
+  const appWithV1 = (
+    await request(app).post(`/jobs/${jobB}/apply`).set('Authorization', `Bearer ${stuToken}`)
+  ).body.id as string;
+
+  const jobBApps = await request(app).get(`/jobs/${jobB}/applications`).set('Authorization', `Bearer ${rec.token}`);
+  assert.equal(jobBApps.body.data[0].hasResume, true);
+
+  // 4. Student replaces profile resume with V2 -> V1 must NOT be deleted because Role B references it!
+  const keyV2 = await uploadPdfContent(stuToken, 'RESUME_V2');
+  const { fileExists } = await import('../services/storage');
+  assert.equal(fileExists(keyV1), true, 'Snapshot PDF referenced by application must be retained');
+  assert.equal(fileExists(keyV2), true);
+
+  // Role B download serves V1; profile download serves V2; response includes no-store cache headers.
+  const snapUrlRes = await request(app)
+    .get(`/uploads/resume/${stuId}/url?applicationId=${appWithV1}`)
+    .set('Authorization', `Bearer ${rec.token}`);
+  assert.equal(snapUrlRes.status, 200);
+  const snapPath = new URL(snapUrlRes.body.url).pathname + new URL(snapUrlRes.body.url).search;
+  const snapPdf = await request(app).get(snapPath);
+  assert.equal(snapPdf.status, 200);
+  assert.equal(snapPdf.headers['cache-control'], 'private, no-store');
+  assert.match(snapPdf.body.toString(), /RESUME_V1/);
+
+  const profileUrlRes = await request(app)
+    .get(`/uploads/resume/${stuId}/url`)
+    .set('Authorization', `Bearer ${stuToken}`);
+  const profPath = new URL(profileUrlRes.body.url).pathname + new URL(profileUrlRes.body.url).search;
+  const profPdf = await request(app).get(profPath);
+  assert.equal(profPdf.status, 200);
+  assert.match(profPdf.body.toString(), /RESUME_V2/);
+
+  // 5. Student replaces profile resume with V3 -> conservative retention keeps V1 and V2 on disk,
+  // preserving in-flight profile signed URLs and preventing stale-key re-confirmation from breaking.
+  const v2UrlBeforeReplace = await request(app)
+    .get(`/uploads/resume/${stuId}/url`)
+    .set('Authorization', `Bearer ${stuToken}`);
+  const v2SignedPath = new URL(v2UrlBeforeReplace.body.url).pathname + new URL(v2UrlBeforeReplace.body.url).search;
+
+  const keyV3 = await uploadPdfContent(stuToken, 'RESUME_V3');
+  assert.equal(fileExists(keyV1), true, 'Referenced snapshot V1 must remain on disk');
+  assert.equal(fileExists(keyV2), true, 'Superseded V2 is conservatively retained on disk');
+  assert.equal(fileExists(keyV3), true);
+
+  // In-flight signed URL issued for V2 before V3 replacement still resolves cleanly.
+  const v2AfterReplace = await request(app).get(v2SignedPath);
+  assert.equal(v2AfterReplace.status, 200);
+  assert.match(v2AfterReplace.body.toString(), /RESUME_V2/);
+
+  // Stale-key re-confirmation (re-confirming V2 after V3) points profile cleanly to an intact PDF.
+  const staleConfirm = await request(app)
+    .post('/uploads/resume/confirm')
+    .set('Authorization', `Bearer ${stuToken}`)
+    .send({ key: keyV2 });
+  assert.equal(staleConfirm.status, 200);
+
+  const staleProfUrl = await request(app)
+    .get(`/uploads/resume/${stuId}/url`)
+    .set('Authorization', `Bearer ${stuToken}`);
+  const staleProfPath = new URL(staleProfUrl.body.url).pathname + new URL(staleProfUrl.body.url).search;
+  const staleProfPdf = await request(app).get(staleProfPath);
+  assert.equal(staleProfPdf.status, 200);
+  assert.match(staleProfPdf.body.toString(), /RESUME_V2/);
+
+  // Historical application snapshot for Role B still serves V1 untouched.
+  const snapStillV1 = await request(app).get(snapPath);
+  assert.equal(snapStillV1.status, 200);
+  assert.match(snapStillV1.body.toString(), /RESUME_V1/);
+});
+
+test('14. Recruiter analytics counts distinct eligible students across overlapping jobs', async () => {
+  await resetDb();
+  const admin = await seedAdmin();
+  const adminAuth = await loginAs(admin.email, admin.password);
+
+  await request(app)
+    .post('/admin/recruiters')
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ name: 'Rita', email: 'rita@acme.dev', password: 'Password@123', companyName: 'Acme' });
+  const rec = await loginAs('rita@acme.dev');
+
+  // Job 1: CSE, CGPA >= 7.5
+  const job1 = (
+    await request(app).post('/jobs').set('Authorization', `Bearer ${rec.token}`).send({
+      title: 'Backend CSE',
+      type: 'placement',
+      minCgpa: 7.5,
+      maxBacklogs: 0,
+      allowedBranches: ['CSE'],
+      deadline: futureIso(10),
+    })
+  ).body.id as string;
+
+  // Job 2: CSE or ECE, CGPA >= 8.0
+  const job2 = (
+    await request(app).post('/jobs').set('Authorization', `Bearer ${rec.token}`).send({
+      title: 'Systems CSE/ECE',
+      type: 'placement',
+      minCgpa: 8.0,
+      maxBacklogs: 0,
+      allowedBranches: ['CSE', 'ECE'],
+      deadline: futureIso(10),
+    })
+  ).body.id as string;
+
+  const cohort = [
+    { email: 'ov-both@s.dev', name: 'Both Eligible', branch: 'CSE', cgpa: 8.5, backlogs: 0 },     // eligible for Job 1 & Job 2
+    { email: 'ov-j1@s.dev', name: 'Job1 Only', branch: 'CSE', cgpa: 7.6, backlogs: 0 },           // eligible for Job 1 only
+    { email: 'ov-j2@s.dev', name: 'Job2 Only', branch: 'ECE', cgpa: 8.3, backlogs: 0 },           // eligible for Job 2 only
+    { email: 'ov-none@s.dev', name: 'Neither', branch: 'MECH', cgpa: 6.5, backlogs: 1 },          // eligible for neither
+  ];
+  for (const s of cohort) {
+    const r = await request(app).post('/auth/register').send({ ...s, password: 'Password@123' });
+    assert.equal(r.status, 201);
+  }
+
+  const res = await request(app).get('/analytics/recruiter').set('Authorization', `Bearer ${rec.token}`);
+  assert.equal(res.status, 200);
+
+  const row1 = res.body.perJob.find((j: any) => j.jobId === job1);
+  const row2 = res.body.perJob.find((j: any) => j.jobId === job2);
+  assert.equal(row1.eligible, 2);
+  assert.equal(row2.eligible, 2);
+  // Distinct students across Job 1 U Job 2 = 3 (NOT 2 + 2 = 4!)
+  assert.equal(res.body.totals.eligible, 3);
+});
+
+test('15. Combined filtering, deterministic sorting with tie-breakers, pagination boundaries, and applicationStatus', async () => {
+  await resetDb();
+  const admin = await seedAdmin();
+  const adminAuth = await loginAs(admin.email, admin.password);
+
+  await request(app)
+    .post('/admin/recruiters')
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ name: 'Rita', email: 'rita@acme.dev', password: 'Password@123', companyName: 'Acme' });
+  const rec = await loginAs('rita@acme.dev');
+
+  const j1 = (
+    await request(app).post('/jobs').set('Authorization', `Bearer ${rec.token}`).send({
+      title: 'Platform Engineer',
+      type: 'placement',
+      minCgpa: 6.0,
+      maxBacklogs: 1,
+      allowedBranches: [],
+      deadline: futureIso(5),
+    })
+  ).body.id as string;
+
+  const j2 = (
+    await request(app).post('/jobs').set('Authorization', `Bearer ${rec.token}`).send({
+      title: 'Platform Intern',
+      type: 'internship',
+      minCgpa: 6.0,
+      maxBacklogs: 1,
+      allowedBranches: [],
+      deadline: futureIso(12),
+    })
+  ).body.id as string;
+
+  const j3Closed = (
+    await request(app).post('/jobs').set('Authorization', `Bearer ${rec.token}`).send({
+      title: 'Data Engineer',
+      type: 'placement',
+      minCgpa: 6.0,
+      maxBacklogs: 1,
+      allowedBranches: [],
+      deadline: futureIso(8),
+    })
+  ).body.id as string;
+  await request(app).patch(`/jobs/${j3Closed}`).set('Authorization', `Bearer ${rec.token}`).send({ isOpen: false });
+
+  // Register 4 students (2 with identical 8.50 CGPA to exercise deterministic tie-breaking)
+  const tokens: string[] = [];
+  const students = [
+    { email: 'f1@s.dev', name: 'Alpha', branch: 'CSE', cgpa: 8.5, backlogs: 0 },
+    { email: 'f2@s.dev', name: 'Beta', branch: 'CSE', cgpa: 8.5, backlogs: 0 },
+    { email: 'f3@s.dev', name: 'Gamma', branch: 'ECE', cgpa: 9.2, backlogs: 0 },
+    { email: 'f4@s.dev', name: 'Delta', branch: 'CSE', cgpa: 7.4, backlogs: 0 },
+  ];
+  for (const s of students) {
+    const r = await request(app).post('/auth/register').send({ ...s, password: 'Password@123' });
+    await uploadResumeFor(r.body.accessToken);
+    tokens.push(r.body.accessToken);
+  }
+
+  // Student 0 applies to j1 (stays applied) and j2 (then withdraws)
+  await request(app).post(`/jobs/${j1}/apply`).set('Authorization', `Bearer ${tokens[0]}`);
+  const j2AppId = (await request(app).post(`/jobs/${j2}/apply`).set('Authorization', `Bearer ${tokens[0]}`)).body.id as string;
+  await request(app)
+    .patch(`/applications/${j2AppId}/status`)
+    .set('Authorization', `Bearer ${tokens[0]}`)
+    .send({ status: 'withdrawn' });
+
+  // Remaining students apply to j1
+  for (const t of tokens.slice(1)) {
+    await request(app).post(`/jobs/${j1}/apply`).set('Authorization', `Bearer ${t}`);
+  }
+
+  // Student GET /jobs?search=Platform&sort=deadline_desc returns applicationStatus accurately
+  const stuJobs = await request(app)
+    .get('/jobs?search=Platform&sort=deadline_desc')
+    .set('Authorization', `Bearer ${tokens[0]}`);
+  assert.equal(stuJobs.status, 200);
+  assert.equal(stuJobs.body.data.length, 2);
+  assert.equal(stuJobs.body.data[0].id, j2);
+  assert.equal(stuJobs.body.data[0].hasApplied, true);
+  assert.equal(stuJobs.body.data[0].applicationStatus, 'withdrawn');
+  assert.equal(stuJobs.body.data[1].id, j1);
+  assert.equal(stuJobs.body.data[1].applicationStatus, 'applied');
+
+  // Recruiter GET /jobs?status=closed&type=placement returns only j3Closed
+  const closedOnly = await request(app)
+    .get('/jobs?status=closed&type=placement')
+    .set('Authorization', `Bearer ${rec.token}`);
+  assert.equal(closedOnly.status, 200);
+  assert.deepEqual(closedOnly.body.data.map((j: any) => j.id), [j3Closed]);
+
+  // Deterministic pagination + cgpa_desc sorting across tied CGPAs on GET /jobs/:id/applications
+  const p1 = await request(app)
+    .get(`/jobs/${j1}/applications?sort=cgpa_desc&page=1&limit=2`)
+    .set('Authorization', `Bearer ${rec.token}`);
+  const p2 = await request(app)
+    .get(`/jobs/${j1}/applications?sort=cgpa_desc&page=2&limit=2`)
+    .set('Authorization', `Bearer ${rec.token}`);
+  assert.equal(p1.status, 200);
+  assert.equal(p2.status, 200);
+  assert.equal(p1.body.pagination.total, 4);
+  assert.equal(p1.body.pagination.totalPages, 2);
+  const allNames = [...p1.body.data, ...p2.body.data].map((a: any) => a.name);
+  assert.deepEqual(allNames, ['Gamma', 'Alpha', 'Beta', 'Delta']);
+
+  // Combined branch + search filter on applicants
+  const filteredApps = await request(app)
+    .get(`/jobs/${j1}/applications?branch=cse&search=bet&status=applied`)
+    .set('Authorization', `Bearer ${rec.token}`);
+  assert.equal(filteredApps.status, 200);
+  assert.deepEqual(filteredApps.body.data.map((a: any) => a.name), ['Beta']);
+
+  // Student /applications/mine?status=withdrawn
+  const myWithdrawn = await request(app)
+    .get('/applications/mine?status=withdrawn')
+    .set('Authorization', `Bearer ${tokens[0]}`);
+  assert.equal(myWithdrawn.status, 200);
+  assert.equal(myWithdrawn.body.data.length, 1);
+  assert.equal(myWithdrawn.body.data[0].status, 'withdrawn');
+
+  // Admin /admin/students (default limit=20 + branch/search filters) & /admin/applications (status/search)
+  const adminStudents = await request(app)
+    .get('/admin/students?branch=CSE&search=del')
+    .set('Authorization', `Bearer ${adminAuth.token}`);
+  assert.equal(adminStudents.status, 200);
+  assert.equal(adminStudents.body.pagination.limit, 20);
+  assert.deepEqual(adminStudents.body.data.map((s: any) => s.name), ['Delta']);
+
+  const adminApps = await request(app)
+    .get('/admin/applications?status=withdrawn&search=Platform')
+    .set('Authorization', `Bearer ${adminAuth.token}`);
+  assert.equal(adminApps.status, 200);
+  assert.equal(adminApps.body.data.length, 1);
+  assert.equal(adminApps.body.data[0].status, 'withdrawn');
+  assert.equal(typeof adminApps.body.data[0].studentId, 'string');
+  assert.equal(adminApps.body.data[0].hasResume, true);
+
+  // Admin apply on behalf of a student with no resume -> GET /admin/applications reports hasResume: false
+  const noResStu = await request(app).post('/auth/register').send({
+    name: 'NoResume Student',
+    email: 'nores-admin-apps@s.dev',
+    password: 'Password@123',
+    branch: 'CSE',
+    cgpa: 8.0,
+    backlogs: 0,
+  });
+  assert.equal(noResStu.status, 201);
+  const noResStuId = noResStu.body.user.id as string;
+  const overrideRes = await request(app)
+    .post('/applications/override')
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ jobId: j1, studentId: noResStuId, note: 'Approved late placement entry' });
+  assert.equal(overrideRes.status, 201);
+
+  const noResApps = await request(app)
+    .get('/admin/applications?search=NoResume')
+    .set('Authorization', `Bearer ${adminAuth.token}`);
+  assert.equal(noResApps.status, 200);
+  assert.equal(noResApps.body.data.length, 1);
+  assert.equal(noResApps.body.data[0].studentId, noResStuId);
+  assert.equal(noResApps.body.data[0].hasResume, false);
+});
+
+test('16. Migrations and seed are idempotent and never reset existing user passwords', async () => {
+  await resetDb();
+
+  // Re-applying schema.sql on an already-migrated DB succeeds cleanly
+  const schemaSql = fs.readFileSync(path.resolve(__dirname, '../db/schema.sql'), 'utf8');
+  await pool.query(schemaSql);
+
+  const { runSeed } = await import('../db/seed');
+  await runSeed();
+
+  async function counts() {
+    const { rows } = await pool.query(
+      `SELECT (SELECT COUNT(*)::int FROM companies) AS companies,
+              (SELECT COUNT(*)::int FROM users) AS users,
+              (SELECT COUNT(*)::int FROM student_profiles) AS profiles,
+              (SELECT COUNT(*)::int FROM jobs) AS jobs,
+              (SELECT COUNT(*)::int FROM job_profiles) AS job_profiles,
+              (SELECT COUNT(*)::int FROM job_rounds) AS job_rounds,
+              (SELECT COUNT(*)::int FROM applications) AS apps,
+              (SELECT COUNT(*)::int FROM application_events) AS events`
+    );
+    return rows[0];
+  }
+
+  const before = await counts();
+  assert.ok(
+    before.companies >= 3 &&
+      before.users >= 15 &&
+      before.jobs >= 7 &&
+      before.job_profiles >= 2 &&
+      before.job_rounds >= 3 &&
+      before.apps >= 5
+  );
+
+  // Change asha@oh.dev's password hash, then re-run seed -> hash must NOT be overwritten, counts must NOT grow!
+  const customHash = await bcrypt.hash('CustomUserPass@999', 4);
+  await pool.query(`UPDATE users SET password_hash = $1 WHERE email = 'asha@oh.dev'`, [customHash]);
+
+  await runSeed();
+
+  const after = await counts();
+  assert.deepEqual(after, before, 'Repeated seed runs must not duplicate companies, users, jobs, profiles, rounds, apps, or events');
+
+  const { rows: ashaRows } = await pool.query<{ password_hash: string }>(
+    `SELECT password_hash FROM users WHERE email = 'asha@oh.dev'`
+  );
+  assert.equal(ashaRows[0].password_hash, customHash, 'Existing user password must never be reset by seed');
+});
+
+test('17. Phase 4E migration preserves pre-existing populated data without invented compensation or schedules', async () => {
+  // Drop Phase 4E additions to simulate a populated pre-Phase-4E database, insert records, then re-apply schema.sql twice
+  await resetDb();
+  await pool.query(`ALTER TABLE applications DROP CONSTRAINT IF EXISTS fk_apps_first_pref_profile`);
+  await pool.query(`ALTER TABLE applications DROP CONSTRAINT IF EXISTS fk_apps_second_pref_profile`);
+  await pool.query(`ALTER TABLE applications DROP CONSTRAINT IF EXISTS chk_apps_distinct_preferences`);
+  await pool.query(`ALTER TABLE applications DROP CONSTRAINT IF EXISTS chk_apps_second_requires_first`);
+  await pool.query(`ALTER TABLE applications DROP COLUMN IF EXISTS first_preference_profile_id`);
+  await pool.query(`ALTER TABLE applications DROP COLUMN IF EXISTS second_preference_profile_id`);
+  await pool.query(`ALTER TABLE applications DROP COLUMN IF EXISTS first_preference_title_snapshot`);
+  await pool.query(`ALTER TABLE applications DROP COLUMN IF EXISTS second_preference_title_snapshot`);
+  await pool.query(`DROP TABLE IF EXISTS job_rounds`);
+  await pool.query(`DROP TABLE IF EXISTS job_profiles`);
+  await pool.query(`ALTER TABLE jobs DROP COLUMN IF EXISTS preference_mode`);
+  await pool.query(`ALTER TABLE jobs DROP COLUMN IF EXISTS jd_key`);
+
+  // Populate legacy rows directly under pre-4E schema
+  const admin = await seedAdmin('mig-admin@test.dev');
+  const hash = await bcrypt.hash('Password@123', 4);
+  const { rows: compRows } = await pool.query(`INSERT INTO companies (name) VALUES ('Legacy Corp') RETURNING id`);
+  const companyId = compRows[0].id as string;
+  const { rows: recRows } = await pool.query(
+    `INSERT INTO users (email, password_hash, name, role, company_id) VALUES ('mig-rec@test.dev', $1, 'Legacy Rec', 'recruiter', $2) RETURNING id`,
+    [hash, companyId]
+  );
+  const recId = recRows[0].id as string;
+  const { rows: stuRows } = await pool.query(
+    `INSERT INTO users (email, password_hash, name, role) VALUES ('mig-stu@test.dev', $1, 'Legacy Stu', 'student') RETURNING id`,
+    [hash]
+  );
+  const stuId = stuRows[0].id as string;
+  const { rows: stu2Rows } = await pool.query(
+    `INSERT INTO users (email, password_hash, name, role) VALUES ('mig-stu2@test.dev', $1, 'Legacy Stu 2', 'student') RETURNING id`,
+    [hash]
+  );
+  const stu2Id = stu2Rows[0].id as string;
+  await pool.query(
+    `INSERT INTO student_profiles (user_id, branch, cgpa, backlogs, resume_key) VALUES ($1, 'CSE', 8.5, 0, NULL), ($2, 'CSE', 8.8, 0, NULL)`,
+    [stuId, stu2Id]
+  );
+  const { rows: jobRows } = await pool.query(
+    `INSERT INTO jobs (company_id, created_by, title, description, type, min_cgpa, max_backlogs, allowed_branches, deadline)
+     VALUES ($1, $2, 'Legacy SWE', 'Pre-4E role', 'placement', 7.0, 0, ARRAY['CSE'], $3) RETURNING id`,
+    [companyId, recId, futureIso(10)]
+  );
+  const legacyJobId = jobRows[0].id as string;
+  const { rows: appRows } = await pool.query(
+    `INSERT INTO applications (job_id, student_id, status) VALUES ($1, $2, 'shortlisted') RETURNING id`,
+    [legacyJobId, stuId]
+  );
+  const legacyAppId = appRows[0].id as string;
+  await pool.query(
+    `INSERT INTO application_events (application_id, from_status, to_status, actor_id, note) VALUES ($1, NULL, 'applied', $2, 'Legacy apply')`,
+    [legacyAppId, stuId]
+  );
+
+  // Apply Phase 4E schema twice (idempotent non-destructive migration)
+  const schemaSql = fs.readFileSync(path.resolve(__dirname, '../db/schema.sql'), 'utf8');
+  await pool.query(schemaSql);
+  await pool.query(schemaSql);
+
+  // Verify legacy job has preferenceMode='none', empty profiles/rounds (zero invented data), and legacy apply with empty body works
+  const stu2Auth = await loginAs('mig-stu2@test.dev');
+  await uploadResumeFor(stu2Auth.token);
+  const jobsRes = await request(app).get('/jobs').set('Authorization', `Bearer ${stu2Auth.token}`);
+  assert.equal(jobsRes.status, 200);
+  const legacyJob = jobsRes.body.data.find((j: any) => j.id === legacyJobId);
+  assert.ok(legacyJob);
+  assert.equal(legacyJob.preferenceMode, 'none');
+  assert.equal(legacyJob.hasJd, false);
+  assert.deepEqual(legacyJob.profiles, []);
+  assert.deepEqual(legacyJob.rounds, []);
+
+  // Legacy empty-body apply continues working
+  const applyRes = await request(app).post(`/jobs/${legacyJobId}/apply`).set('Authorization', `Bearer ${stu2Auth.token}`);
+  assert.equal(applyRes.status, 201);
+
+  // Pre-existing application + audit history preserved
+  const adminAuth = await loginAs(admin.email, admin.password);
+  const histRes = await request(app).get(`/applications/${legacyAppId}/history`).set('Authorization', `Bearer ${adminAuth.token}`);
+  assert.equal(histRes.status, 200);
+  assert.equal(histRes.body.length, 1);
+  assert.equal(histRes.body[0].note, 'Legacy apply');
+});
+
+test('18. Multi-profile drives, single & ranked preferences, admin apply-on-behalf, and analytics non-double-counting', async () => {
+  await resetDb();
+  const admin = await seedAdmin();
+  const adminAuth = await loginAs(admin.email, admin.password);
+  await request(app)
+    .post('/admin/recruiters')
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ name: 'Rita', email: 'rita@multi.dev', password: 'Password@123', companyName: 'MultiCorp' });
+  const rec = await loginAs('rita@multi.dev');
+
+  // Create multi-profile ranked_two drive with 3 profiles & 2 rounds (1 scheduled, 1 TBA)
+  const rankedCreate = await request(app)
+    .post('/jobs')
+    .set('Authorization', `Bearer ${rec.token}`)
+    .send({
+      title: 'Campus Tech Drive',
+      description: 'Multi-track hiring drive',
+      type: 'placement',
+      minCgpa: 7.0,
+      maxBacklogs: 0,
+      allowedBranches: ['CSE', 'ISE'],
+      deadline: futureIso(10),
+      preferenceMode: 'ranked_two',
+      profiles: [
+        { title: 'Backend Engineer', compensation: '14 - 16 LPA', description: 'Node & Postgres' },
+        { title: 'Frontend Engineer', compensation: '12 LPA', description: 'React & TypeScript' },
+        { title: 'QA Automation', compensation: '   ', description: 'Undisclosed comp -> null' },
+      ],
+      rounds: [
+        { name: 'Online Assessment', scheduledAt: futureIso(12), details: 'HackerRank 90m' },
+        { name: 'HR Interview', scheduledAt: null, details: 'TBA after technical round' },
+      ],
+    });
+  assert.equal(rankedCreate.status, 201);
+  const rankedJobId = rankedCreate.body.id as string;
+
+  // Create a single-preference multi-profile drive AND a single-profile internship with monthly stipend
+  const singlePrefCreate = await request(app)
+    .post('/jobs')
+    .set('Authorization', `Bearer ${rec.token}`)
+    .send({
+      title: 'Product Track Drive',
+      description: 'Pick one profile',
+      type: 'placement',
+      minCgpa: 7.0,
+      maxBacklogs: 0,
+      allowedBranches: ['CSE'],
+      deadline: futureIso(10),
+      preferenceMode: 'single',
+      profiles: [
+        { title: 'Product Analyst', compensation: '10 LPA', description: '' },
+        { title: 'APM', compensation: '0', description: 'Explicit zero preserved' },
+      ],
+    });
+  assert.equal(singlePrefCreate.status, 201);
+  const singlePrefJobId = singlePrefCreate.body.id as string;
+
+  const singleProfileIntern = await request(app)
+    .post('/jobs')
+    .set('Authorization', `Bearer ${rec.token}`)
+    .send({
+      title: 'Summer Stipend Intern',
+      description: 'Single-profile internship',
+      type: 'internship',
+      minCgpa: 7.0,
+      maxBacklogs: 0,
+      allowedBranches: ['CSE'],
+      deadline: futureIso(10),
+      preferenceMode: 'none',
+      profiles: [{ title: 'SWE Intern', compensation: '₹45,000 / month', description: '10 weeks' }],
+    });
+  assert.equal(singleProfileIntern.status, 201);
+  const internJobId = singleProfileIntern.body.id as string;
+
+  // Fetch jobs and inspect profiles, compensation normalization, and rounds
+  const listRes = await request(app).get('/jobs').set('Authorization', `Bearer ${rec.token}`);
+  assert.equal(listRes.status, 200);
+  const rankedJob = listRes.body.data.find((j: any) => j.id === rankedJobId);
+  const singlePrefJob = listRes.body.data.find((j: any) => j.id === singlePrefJobId);
+  const internJob = listRes.body.data.find((j: any) => j.id === internJobId);
+
+  assert.equal(rankedJob.profiles.length, 3);
+  assert.equal(rankedJob.profiles[2].compensation, null, 'Whitespace compensation must normalize to null (undisclosed)');
+  assert.equal(singlePrefJob.profiles[1].compensation, '0', 'Explicit zero must remain distinct from undisclosed null');
+  assert.equal(rankedJob.rounds.length, 2);
+  assert.equal(rankedJob.rounds[1].scheduledAt, null);
+  assert.equal(internJob.profiles[0].compensation, '₹45,000 / month');
+
+  const [pBack, pFront] = rankedJob.profiles;
+  const [otherDriveProfile] = singlePrefJob.profiles;
+
+  // Register 2 eligible students
+  const s1 = await request(app).post('/auth/register').send({
+    name: 'Stu One',
+    email: 'stu1-4e@s.dev',
+    password: 'Password@123',
+    branch: 'CSE',
+    cgpa: 8.5,
+    backlogs: 0,
+  });
+  const s2 = await request(app).post('/auth/register').send({
+    name: 'Stu Two',
+    email: 'stu2-4e@s.dev',
+    password: 'Password@123',
+    branch: 'CSE',
+    cgpa: 8.2,
+    backlogs: 0,
+  });
+  await uploadResumeFor(s1.body.accessToken);
+  await uploadResumeFor(s2.body.accessToken);
+
+  // Invalid preference submissions on ranked_two drive -> 400
+  assert.equal(
+    (await request(app).post(`/jobs/${rankedJobId}/apply`).set('Authorization', `Bearer ${s1.body.accessToken}`).send({})).status,
+    400
+  );
+  assert.equal(
+    (
+      await request(app)
+        .post(`/jobs/${rankedJobId}/apply`)
+        .set('Authorization', `Bearer ${s1.body.accessToken}`)
+        .send({ firstPreferenceProfileId: pBack.id })
+    ).status,
+    400
+  );
+  assert.equal(
+    (
+      await request(app)
+        .post(`/jobs/${rankedJobId}/apply`)
+        .set('Authorization', `Bearer ${s1.body.accessToken}`)
+        .send({ firstPreferenceProfileId: pBack.id, secondPreferenceProfileId: pBack.id })
+    ).status,
+    400
+  );
+  assert.equal(
+    (
+      await request(app)
+        .post(`/jobs/${rankedJobId}/apply`)
+        .set('Authorization', `Bearer ${s1.body.accessToken}`)
+        .send({ firstPreferenceProfileId: pBack.id, secondPreferenceProfileId: otherDriveProfile.id })
+    ).status,
+    400
+  );
+
+  // Valid ranked_two application succeeds; second apply to same drive rejected 409
+  const okApply = await request(app)
+    .post(`/jobs/${rankedJobId}/apply`)
+    .set('Authorization', `Bearer ${s1.body.accessToken}`)
+    .send({ firstPreferenceProfileId: pBack.id, secondPreferenceProfileId: pFront.id });
+  assert.equal(okApply.status, 201);
+
+  assert.equal(
+    (
+      await request(app)
+        .post(`/jobs/${rankedJobId}/apply`)
+        .set('Authorization', `Bearer ${s1.body.accessToken}`)
+        .send({ firstPreferenceProfileId: pFront.id, secondPreferenceProfileId: pBack.id })
+    ).status,
+    409
+  );
+
+  // Single-preference drive rejects 2nd preference (400) and accepts 1st preference (201)
+  assert.equal(
+    (
+      await request(app)
+        .post(`/jobs/${singlePrefJobId}/apply`)
+        .set('Authorization', `Bearer ${s1.body.accessToken}`)
+        .send({ firstPreferenceProfileId: singlePrefJob.profiles[0].id, secondPreferenceProfileId: singlePrefJob.profiles[1].id })
+    ).status,
+    400
+  );
+  assert.equal(
+    (
+      await request(app)
+        .post(`/jobs/${singlePrefJobId}/apply`)
+        .set('Authorization', `Bearer ${s1.body.accessToken}`)
+        .send({ firstPreferenceProfileId: singlePrefJob.profiles[0].id })
+    ).status,
+    201
+  );
+
+  // Single-profile drive rejects spurious preference (400) and accepts empty body (201)
+  assert.equal(
+    (
+      await request(app)
+        .post(`/jobs/${internJobId}/apply`)
+        .set('Authorization', `Bearer ${s1.body.accessToken}`)
+        .send({ firstPreferenceProfileId: internJob.profiles[0].id })
+    ).status,
+    400
+  );
+  assert.equal(
+    (await request(app).post(`/jobs/${internJobId}/apply`).set('Authorization', `Bearer ${s1.body.accessToken}`)).status,
+    201
+  );
+
+  // Admin apply-on-behalf enforces preferences on multi-profile drive
+  assert.equal(
+    (
+      await request(app)
+        .post('/applications/override')
+        .set('Authorization', `Bearer ${adminAuth.token}`)
+        .send({ jobId: rankedJobId, studentId: s2.body.user.id, note: 'Missing prefs should fail' })
+    ).status,
+    400
+  );
+  assert.equal(
+    (
+      await request(app)
+        .post('/applications/override')
+        .set('Authorization', `Bearer ${adminAuth.token}`)
+        .send({
+          jobId: rankedJobId,
+          studentId: s2.body.user.id,
+          note: 'Approved late placement entry',
+          firstPreferenceProfileId: pFront.id,
+          secondPreferenceProfileId: pBack.id,
+        })
+    ).status,
+    201
+  );
+
+  // Analytics must NOT double-count eligible students or applications across 3 profiles / 2 rounds
+  const recAnalytics = await request(app).get('/analytics/recruiter').set('Authorization', `Bearer ${rec.token}`);
+  assert.equal(recAnalytics.status, 200);
+  const rankedStat = recAnalytics.body.perJob.find((r: any) => r.jobId === rankedJobId);
+  assert.equal(rankedStat.eligible, 2);
+  assert.equal(rankedStat.applied, 2);
+  assert.equal(recAnalytics.body.totals.eligible, 2);
+  assert.equal(recAnalytics.body.totals.applied, 4); // 2 on ranked, 1 on singlePref, 1 on intern
+});
+
+test('19. Historical preference snapshots, single-profile protection, safe post-application edits, and atomic rollback', async () => {
+  await resetDb();
+  const admin = await seedAdmin();
+  const adminAuth = await loginAs(admin.email, admin.password);
+  await request(app)
+    .post('/admin/recruiters')
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ name: 'Rita', email: 'rita@edit.dev', password: 'Password@123', companyName: 'EditCorp' });
+  const rec = await loginAs('rita@edit.dev');
+
+  // Create two jobs (one ranked_two, one single-profile)
+  const multiId = (
+    await request(app).post('/jobs').set('Authorization', `Bearer ${rec.token}`).send({
+      title: 'Editable Multi Drive',
+      description: 'Original description',
+      type: 'placement',
+      minCgpa: 7.0,
+      maxBacklogs: 0,
+      allowedBranches: ['CSE'],
+      deadline: futureIso(10),
+      preferenceMode: 'ranked_two',
+      profiles: [
+        { title: 'Core Backend', compensation: '14 LPA', description: '' },
+        { title: 'Web Frontend', compensation: '12 LPA', description: '' },
+        { title: 'Unselected Track', compensation: '11 LPA', description: '' },
+      ],
+      rounds: [{ name: 'Round 1', scheduledAt: futureIso(11), details: 'Online' }],
+    })
+  ).body.id as string;
+
+  const singleId = (
+    await request(app).post('/jobs').set('Authorization', `Bearer ${rec.token}`).send({
+      title: 'Single Role Drive',
+      description: 'Protected single profile',
+      type: 'internship',
+      minCgpa: 7.0,
+      maxBacklogs: 0,
+      allowedBranches: ['CSE'],
+      deadline: futureIso(10),
+      preferenceMode: 'none',
+      profiles: [{ title: 'Data Intern', compensation: '₹30,000 / month', description: '' }],
+    })
+  ).body.id as string;
+
+  const jobsBefore = (await request(app).get('/jobs').set('Authorization', `Bearer ${rec.token}`)).body.data;
+  const multi = jobsBefore.find((j: any) => j.id === multiId);
+  const single = jobsBefore.find((j: any) => j.id === singleId);
+
+  const stu = await request(app).post('/auth/register').send({
+    name: 'Snap Stu',
+    email: 'snap-stu@s.dev',
+    password: 'Password@123',
+    branch: 'CSE',
+    cgpa: 8.5,
+    backlogs: 0,
+  });
+  await uploadResumeFor(stu.body.accessToken);
+
+  assert.equal(
+    (
+      await request(app)
+        .post(`/jobs/${multiId}/apply`)
+        .set('Authorization', `Bearer ${stu.body.accessToken}`)
+        .send({ firstPreferenceProfileId: multi.profiles[0].id, secondPreferenceProfileId: multi.profiles[1].id })
+    ).status,
+    201
+  );
+  assert.equal(
+    (await request(app).post(`/jobs/${singleId}/apply`).set('Authorization', `Bearer ${stu.body.accessToken}`)).status,
+    201
+  );
+
+  // 1) Deleting referenced profile -> 409
+  assert.equal(
+    (
+      await request(app)
+        .patch(`/jobs/${multiId}`)
+        .set('Authorization', `Bearer ${rec.token}`)
+        .send({
+          profiles: [
+            { id: multi.profiles[1].id, title: 'Web Frontend', compensation: '12 LPA', description: '' },
+            { id: multi.profiles[2].id, title: 'Unselected Track', compensation: '11 LPA', description: '' },
+          ],
+        })
+    ).status,
+    409
+  );
+
+  // 2) Changing preferenceMode or type after applications exist -> 409
+  assert.equal(
+    (await request(app).patch(`/jobs/${multiId}`).set('Authorization', `Bearer ${rec.token}`).send({ preferenceMode: 'single' })).status,
+    409
+  );
+  assert.equal(
+    (await request(app).patch(`/jobs/${multiId}`).set('Authorization', `Bearer ${rec.token}`).send({ type: 'internship' })).status,
+    409
+  );
+
+  // 3) Single-profile drive protects existing profile from deletion OR replacement (even though preference IDs are NULL) -> 409
+  assert.equal(
+    (
+      await request(app)
+        .patch(`/jobs/${singleId}`)
+        .set('Authorization', `Bearer ${rec.token}`)
+        .send({ profiles: [{ title: 'Replaced Profile Without Id', compensation: '₹50,000 / month', description: '' }] })
+    ).status,
+    409
+  );
+
+  // 4) Cross-drive profile ID in edit -> 400 and entire edit rolls back (title must remain unchanged!)
+  const badEdit = await request(app)
+    .patch(`/jobs/${multiId}`)
+    .set('Authorization', `Bearer ${rec.token}`)
+    .send({
+      title: 'Should Roll Back',
+      profiles: [
+        { id: single.profiles[0].id, title: 'Stolen Profile', compensation: '1 LPA', description: '' },
+        { id: multi.profiles[0].id, title: 'Core Backend', compensation: '14 LPA', description: '' },
+      ],
+    });
+  assert.equal(badEdit.status, 400);
+  const afterRollback = (await request(app).get('/jobs').set('Authorization', `Bearer ${rec.token}`)).body.data.find(
+    (j: any) => j.id === multiId
+  );
+  assert.equal(afterRollback.title, 'Editable Multi Drive');
+
+  // 5) Safe edits succeed: rename profile for future applicants, remove unreferenced 3rd profile, reorder/add rounds, update description
+  const safeEdit = await request(app)
+    .patch(`/jobs/${multiId}`)
+    .set('Authorization', `Bearer ${rec.token}`)
+    .send({
+      description: 'Updated description',
+      profiles: [
+        { id: multi.profiles[0].id, title: 'Senior Backend Track', compensation: '16 LPA', description: 'Updated' },
+        { id: multi.profiles[1].id, title: 'Web Frontend', compensation: '13 LPA', description: '' },
+      ],
+      rounds: [
+        { name: 'Pre-Placement Talk', scheduledAt: futureIso(10), details: 'Main auditorium' },
+        { id: multi.rounds[0].id, name: 'Round 1 Updated', scheduledAt: futureIso(12), details: 'Online proctored' },
+      ],
+    });
+  assert.equal(safeEdit.status, 200);
+
+  // Verify historical application STILL reports original submitted snapshot title ('Core Backend'), NOT renamed 'Senior Backend Track'
+  const recApplicants = await request(app)
+    .get(`/jobs/${multiId}/applications`)
+    .set('Authorization', `Bearer ${rec.token}`);
+  assert.equal(recApplicants.status, 200);
+  assert.equal(recApplicants.body.data[0].firstPreferenceTitle, 'Core Backend');
+  assert.equal(recApplicants.body.data[0].secondPreferenceTitle, 'Web Frontend');
+
+  const stuApps = await request(app)
+    .get('/applications/mine')
+    .set('Authorization', `Bearer ${stu.body.accessToken}`);
+  const multiApp = stuApps.body.data.find((a: any) => a.jobId === multiId);
+  assert.equal(multiApp.firstPreferenceTitle, 'Core Backend');
+});
+
+test('20. Concurrent apply and drive edit serialize cleanly via row locking without corruption or 500s', async () => {
+  await resetDb();
+  const admin = await seedAdmin();
+  const adminAuth = await loginAs(admin.email, admin.password);
+  await request(app)
+    .post('/admin/recruiters')
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ name: 'Rita', email: 'rita@race.dev', password: 'Password@123', companyName: 'RaceCorp' });
+  const rec = await loginAs('rita@race.dev');
+
+  const jobId = (
+    await request(app).post('/jobs').set('Authorization', `Bearer ${rec.token}`).send({
+      title: 'Race Drive',
+      description: 'Concurrency test',
+      type: 'placement',
+      minCgpa: 7.0,
+      maxBacklogs: 0,
+      allowedBranches: ['CSE'],
+      deadline: futureIso(10),
+      preferenceMode: 'ranked_two',
+      profiles: [
+        { title: 'Track A', compensation: '12 LPA', description: '' },
+        { title: 'Track B', compensation: '12 LPA', description: '' },
+      ],
+    })
+  ).body.id as string;
+
+  const job = (await request(app).get('/jobs').set('Authorization', `Bearer ${rec.token}`)).body.data[0];
+  const stu = await request(app).post('/auth/register').send({
+    name: 'Race Stu',
+    email: 'race-stu@s.dev',
+    password: 'Password@123',
+    branch: 'CSE',
+    cgpa: 8.5,
+    backlogs: 0,
+  });
+  await uploadResumeFor(stu.body.accessToken);
+
+  // Race student apply (ranked_two) vs recruiter changing preferenceMode to 'single'
+  const [applyRes, patchRes] = await Promise.all([
+    request(app)
+      .post(`/jobs/${jobId}/apply`)
+      .set('Authorization', `Bearer ${stu.body.accessToken}`)
+      .send({ firstPreferenceProfileId: job.profiles[0].id, secondPreferenceProfileId: job.profiles[1].id }),
+    request(app)
+      .patch(`/jobs/${jobId}`)
+      .set('Authorization', `Bearer ${rec.token}`)
+      .send({ preferenceMode: 'single' }),
+  ]);
+
+  assert.notEqual(applyRes.status, 500);
+  assert.notEqual(patchRes.status, 500);
+
+  // Exactly one must win and the loser must get a clean domain error (409 or 400):
+  // - If apply won (201), patch MUST fail with 409 (applications now exist).
+  // - If patch won (200), apply MUST fail with 400 (single mode forbids 2nd preference).
+  if (applyRes.status === 201) {
+    assert.equal(patchRes.status, 409);
+  } else {
+    assert.equal(patchRes.status, 200);
+    assert.equal(applyRes.status, 400);
+  }
+});
+
+test('21. JD PDF upload/download authorization, cross-company isolation, and resume prefix isolation', async () => {
+  await resetDb();
+  const admin = await seedAdmin();
+  const adminAuth = await loginAs(admin.email, admin.password);
+
+  await request(app)
+    .post('/admin/recruiters')
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ name: 'Rec A', email: 'reca@jd.dev', password: 'Password@123', companyName: 'JdCorpA' });
+  await request(app)
+    .post('/admin/recruiters')
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ name: 'Rec B', email: 'recb@jd.dev', password: 'Password@123', companyName: 'JdCorpB' });
+
+  const recA = await loginAs('reca@jd.dev');
+  const recB = await loginAs('recb@jd.dev');
+
+  const stuA = await request(app).post('/auth/register').send({
+    name: 'Stu A',
+    email: 'stua@jd.dev',
+    password: 'Password@123',
+    branch: 'CSE',
+    cgpa: 8.5,
+    backlogs: 0,
+  });
+  const stuB = await request(app).post('/auth/register').send({
+    name: 'Stu B',
+    email: 'stub@jd.dev',
+    password: 'Password@123',
+    branch: 'CSE',
+    cgpa: 8.5,
+    backlogs: 0,
+  });
+  await uploadResumeFor(stuA.body.accessToken);
+
+  // Student cannot sign JD uploads -> 403
+  assert.equal(
+    (await request(app).post('/uploads/jd/sign').set('Authorization', `Bearer ${stuA.body.accessToken}`)).status,
+    403
+  );
+
+  // Recruiter A signs and uploads a valid JD PDF (to staging prefix)
+  const signRes = await request(app).post('/uploads/jd/sign').set('Authorization', `Bearer ${recA.token}`);
+  assert.equal(signRes.status, 200);
+  const { key: jdKey, uploadUrl } = signRes.body as { key: string; uploadUrl: string };
+  assert.ok(jdKey.startsWith('staging/jds/'));
+
+  const putUrl = new URL(uploadUrl);
+  // Non-PDF rejected -> 400
+  assert.equal(
+    (
+      await request(app)
+        .put(putUrl.pathname + putUrl.search)
+        .set('Content-Type', 'application/pdf')
+        .send(Buffer.from('NOT-A-PDF'))
+    ).status,
+    400
+  );
+  // Valid PDF accepted -> 200; reusing same upload URL rejected -> 409
+  assert.equal(
+    (
+      await request(app)
+        .put(putUrl.pathname + putUrl.search)
+        .set('Content-Type', 'application/pdf')
+        .send(Buffer.from('%PDF-1.4\n%JD_CORP_A_V1\n'))
+    ).status,
+    200
+  );
+  assert.equal(
+    (
+      await request(app)
+        .put(putUrl.pathname + putUrl.search)
+        .set('Content-Type', 'application/pdf')
+        .send(Buffer.from('%PDF-1.4\n%JD_TAMPERED\n'))
+    ).status,
+    409
+  );
+
+  // Resume security regression: student MUST NOT be able to confirm a jds/... key as their resume!
+  assert.equal(
+    (
+      await request(app)
+        .post('/uploads/resume/confirm')
+        .set('Authorization', `Bearer ${stuA.body.accessToken}`)
+        .send({ key: jdKey })
+    ).status,
+    400
+  );
+
+  // Recruiter B MUST NOT attach Recruiter A's jdKey to their own job -> 403
+  assert.equal(
+    (
+      await request(app)
+        .post('/jobs')
+        .set('Authorization', `Bearer ${recB.token}`)
+        .send({
+          title: 'Stolen JD Role',
+          type: 'placement',
+          minCgpa: 7.0,
+          maxBacklogs: 0,
+          allowedBranches: ['CSE'],
+          deadline: futureIso(10),
+          jdKey,
+        })
+    ).status,
+    403
+  );
+
+  // Recruiter A creates job with JD PDF
+  const jobId = (
+    await request(app)
+      .post('/jobs')
+      .set('Authorization', `Bearer ${recA.token}`)
+      .send({
+        title: 'Role With JD',
+        type: 'placement',
+        minCgpa: 7.0,
+        maxBacklogs: 0,
+        allowedBranches: ['CSE'],
+        deadline: futureIso(10),
+        jdKey,
+      })
+  ).body.id as string;
+
+  // Download RBAC while open: Rec A (200), Admin (200), Stu A (200), Stu B (200), Rec B (403)
+  const recADl = await request(app).get(`/uploads/jd/${jobId}/url`).set('Authorization', `Bearer ${recA.token}`);
+  assert.equal(recADl.status, 200);
+  const dlUrl = new URL(recADl.body.url as string);
+  const pdfResp = await request(app).get(dlUrl.pathname + dlUrl.search);
+  assert.equal(pdfResp.status, 200);
+  assert.ok(pdfResp.body.toString().includes('JD_CORP_A_V1'));
+  assert.equal(pdfResp.headers['content-disposition'], 'inline; filename="job-description.pdf"');
+
+  assert.equal((await request(app).get(`/uploads/jd/${jobId}/url`).set('Authorization', `Bearer ${adminAuth.token}`)).status, 200);
+  assert.equal((await request(app).get(`/uploads/jd/${jobId}/url`).set('Authorization', `Bearer ${stuA.body.accessToken}`)).status, 200);
+  assert.equal((await request(app).get(`/uploads/jd/${jobId}/url`).set('Authorization', `Bearer ${recB.token}`)).status, 403);
+
+  // Stu A applies, then Rec A closes job -> Stu A (applied) still gets 200, Stu B (unapplied) gets 403!
+  assert.equal(
+    (await request(app).post(`/jobs/${jobId}/apply`).set('Authorization', `Bearer ${stuA.body.accessToken}`)).status,
+    201
+  );
+  assert.equal(
+    (await request(app).patch(`/jobs/${jobId}`).set('Authorization', `Bearer ${recA.token}`).send({ isOpen: false })).status,
+    200
+  );
+  assert.equal((await request(app).get(`/uploads/jd/${jobId}/url`).set('Authorization', `Bearer ${stuA.body.accessToken}`)).status, 200);
+  assert.equal((await request(app).get(`/uploads/jd/${jobId}/url`).set('Authorization', `Bearer ${stuB.body.accessToken}`)).status, 403);
+});
+
+test('22. Readiness probe, production admin bootstrap without demo accounts, and seed production guard', async () => {
+  await resetDb();
+
+  // Readiness probe checks DB connectivity and reports storage provider
+  const readyRes = await request(app).get('/health/ready');
+  assert.equal(readyRes.status, 200);
+  assert.deepEqual(readyRes.body, { ok: true, db: 'up', storage: 'local' });
+
+  // Production admin bootstrap creates ONLY the configured admin (zero demo accounts or jobs)
+  const { runBootstrapAdmin } = await import('../db/bootstrapAdmin');
+  const first = await runBootstrapAdmin({
+    BOOTSTRAP_ADMIN_NAME: 'Campus Placement Officer',
+    BOOTSTRAP_ADMIN_EMAIL: 'officer@university.edu',
+    BOOTSTRAP_ADMIN_PASSWORD: 'ProdStrongPassword!2026',
+  });
+  assert.equal(first.created, true);
+
+  const { rows: users } = await pool.query<{ email: string; role: string; password_hash: string }>(
+    `SELECT email, role, password_hash FROM users`
+  );
+  assert.equal(users.length, 1);
+  assert.equal(users[0].email, 'officer@university.edu');
+  assert.equal(users[0].role, 'admin');
+  const initialHash = users[0].password_hash;
+
+  // Re-running bootstrapAdmin with a different password MUST NOT overwrite the existing admin's password
+  const second = await runBootstrapAdmin({
+    BOOTSTRAP_ADMIN_NAME: 'Campus Placement Officer',
+    BOOTSTRAP_ADMIN_EMAIL: 'officer@university.edu',
+    BOOTSTRAP_ADMIN_PASSWORD: 'DifferentPassword!9999',
+  });
+  assert.equal(second.created, false);
+  const { rows: usersAfter } = await pool.query<{ password_hash: string }>(
+    `SELECT password_hash FROM users WHERE email = 'officer@university.edu'`
+  );
+  assert.equal(usersAfter[0].password_hash, initialHash);
+
+  // Seed script refuses to run when NODE_ENV=production without explicit ALLOW_DEMO_SEED=true
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevAllow = process.env.ALLOW_DEMO_SEED;
+  try {
+    process.env.NODE_ENV = 'production';
+    delete process.env.ALLOW_DEMO_SEED;
+    const { runSeed } = await import('../db/seed');
+    await assert.rejects(() => runSeed(), /Refusing to seed demo accounts/i);
+  } finally {
+    process.env.NODE_ENV = prevNodeEnv;
+    if (prevAllow !== undefined) process.env.ALLOW_DEMO_SEED = prevAllow;
+  }
+});

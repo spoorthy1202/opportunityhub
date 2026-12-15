@@ -1,14 +1,41 @@
-import { Pool, PoolClient, QueryResultRow } from 'pg';
-import { env } from '../config/env';
+import fs from 'fs';
+import { Pool, PoolClient, PoolConfig, QueryResultRow } from 'pg';
+import type { ConnectionOptions } from 'tls';
+import { env, EnvConfig } from '../config/env';
 
-export const pool = new Pool({ connectionString: env.DATABASE_URL });
+export function buildPgSslConfig(cfg: Pick<EnvConfig, 'DATABASE_SSL' | 'DATABASE_SSL_CA_PATH'>): PoolConfig['ssl'] {
+  if (cfg.DATABASE_SSL === 'disable') return false;
+  if (cfg.DATABASE_SSL === 'require') {
+    return { rejectUnauthorized: false };
+  }
+  const sslOpts: ConnectionOptions = { rejectUnauthorized: true };
+  if (cfg.DATABASE_SSL_CA_PATH) {
+    sslOpts.ca = fs.readFileSync(cfg.DATABASE_SSL_CA_PATH, 'utf8');
+  }
+  return sslOpts;
+}
 
-export async function query<T extends QueryResultRow = any>(text: string, params: unknown[] = []) {
-  const res = await pool.query<T>(text, params as any[]);
+export const pool = new Pool({
+  connectionString: env.DATABASE_URL,
+  ssl: buildPgSslConfig(env),
+});
+
+pool.on('error', (err) => {
+  console.error('[db] Unexpected error on idle PostgreSQL client:', err.message);
+});
+
+export async function query<T extends QueryResultRow = Record<string, unknown>>(
+  text: string,
+  params: unknown[] = []
+): Promise<T[]> {
+  const res = await pool.query<T>(text, params);
   return res.rows;
 }
 
-export async function queryOne<T extends QueryResultRow = any>(text: string, params: unknown[] = []) {
+export async function queryOne<T extends QueryResultRow = Record<string, unknown>>(
+  text: string,
+  params: unknown[] = []
+): Promise<T | null> {
   const rows = await query<T>(text, params);
   return rows[0] ?? null;
 }

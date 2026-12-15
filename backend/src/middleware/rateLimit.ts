@@ -16,6 +16,25 @@ export function createAuthRateLimiter(opts: AuthRateLimitOptions = {}) {
     limit: opts.max ?? env.LOGIN_RATE_LIMIT_MAX,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
-    message: { error: 'Too many authentication attempts; please try again later' },
+    message: {
+      error: 'Too many authentication attempts; please try again later',
+      code: 'RATE_LIMITED',
+    },
+  });
+}
+
+/**
+ * Limits signed-URL minting on /uploads/resume/sign to prevent unconfirmed upload spam.
+ */
+export function createUploadSignRateLimiter(opts: AuthRateLimitOptions = {}) {
+  return rateLimit({
+    windowMs: opts.windowMs ?? 15 * 60 * 1000,
+    limit: opts.max ?? (env.NODE_ENV === 'test' ? 1000 : 20),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: {
+      error: 'Too many resume upload requests; please try again later',
+      code: 'RATE_LIMITED',
+    },
   });
 }

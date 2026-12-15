@@ -24,7 +24,9 @@ export default function RoleGuard({ role, children }: { role: Role; children: Re
   return (
     <div className="app-shell">
       <Nav />
-      <main className="container">{children}</main>
+      <main id="main-content" className="container">
+        {children}
+      </main>
       <Footer />
     </div>
   );

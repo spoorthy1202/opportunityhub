@@ -1,0 +1,20 @@
+[
+  {
+    "AllowedHeaders": [
+      "Content-Type",
+      "If-None-Match"
+    ],
+    "AllowedMethods": [
+      "PUT",
+      "GET",
+      "HEAD"
+    ],
+    "AllowedOrigins": [
+      "https://REPLACE_WITH_YOUR_FRONTEND_ORIGIN"
+    ],
+    "ExposeHeaders": [
+      "ETag"
+    ],
+    "MaxAgeSeconds": 3000
+  }
+]

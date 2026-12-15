@@ -1,5 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { api, clearSession, getAccessToken, login, setAccessToken } from './api';
+import {
+  CSRF_HEADER_NAME,
+  CSRF_HEADER_VALUE,
+  api,
+  clearSession,
+  getAccessToken,
+  login,
+  logout,
+  setAccessToken,
+} from './api';
 
 describe('api client (httpOnly cookie auth + in-memory access token)', () => {
   const fetchMock = vi.fn();
@@ -37,12 +46,12 @@ describe('api client (httpOnly cookie auth + in-memory access token)', () => {
     );
   });
 
-  it('automatically refreshes via httpOnly cookie on 401 and retries the original request', async () => {
+  it('automatically refreshes via httpOnly cookie with CSRF header on 401 and retries once', async () => {
     setAccessToken('expired-token');
 
     // 1. Initial /jobs returns 401
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'Expired' }), { status: 401 }));
-    // 2. /auth/refresh succeeds using httpOnly cookie
+    // 2. /auth/refresh succeeds using httpOnly cookie + anti-CSRF header
     fetchMock.mockResolvedValueOnce(
       new Response(
         JSON.stringify({
@@ -54,10 +63,10 @@ describe('api client (httpOnly cookie auth + in-memory access token)', () => {
     );
     // 3. Retried /jobs succeeds with fresh token
     fetchMock.mockResolvedValueOnce(
-      new Response(JSON.stringify({ data: [{ id: 'j1' }], pagination: { page: 1, limit: 20, total: 1, totalPages: 1 } }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      })
+      new Response(
+        JSON.stringify({ data: [{ id: 'j1' }], pagination: { page: 1, limit: 20, total: 1, totalPages: 1 } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
     );
 
     const res = await api('/jobs');
@@ -65,6 +74,22 @@ describe('api client (httpOnly cookie auth + in-memory access token)', () => {
     expect(getAccessToken()).toBe('fresh-token-2');
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(fetchMock.mock.calls[1][0]).toMatch(/\/auth\/refresh$/);
-    expect(fetchMock.mock.calls[1][1]).toMatchObject({ method: 'POST', credentials: 'include' });
+    expect(fetchMock.mock.calls[1][1]).toMatchObject({
+      method: 'POST',
+      credentials: 'include',
+      headers: { [CSRF_HEADER_NAME]: CSRF_HEADER_VALUE },
+    });
+  });
+
+  it('sends anti-CSRF header on /auth/logout and clears in-memory access token', async () => {
+    setAccessToken('active-token');
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    await logout();
+    expect(getAccessToken()).toBeNull();
+    expect(fetchMock.mock.calls[0][0]).toMatch(/\/auth\/logout$/);
+    expect(fetchMock.mock.calls[0][1].headers).toMatchObject({
+      [CSRF_HEADER_NAME]: CSRF_HEADER_VALUE,
+    });
   });
 });

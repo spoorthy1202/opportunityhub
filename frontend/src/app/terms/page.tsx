@@ -4,59 +4,74 @@ import Footer from '@/components/Footer';
 export default function TermsPage() {
   return (
     <div className="app-shell">
+      <a href="#main-content" className="skip-link">
+        Skip to main content
+      </a>
+
       <header className="nav">
         <div className="nav-inner">
           <Link href="/" className="brand">
             <span className="brand-mark">OH</span>
             <span className="brand-name">OpportunityHub</span>
           </Link>
-          <Link href="/login" className="btn secondary sm" style={{ textDecoration: 'none' }}>
-            Back to sign in
-          </Link>
+          <div className="nav-links">
+            <Link href="/" className="nav-link">
+              Overview
+            </Link>
+            <Link href="/login" className="btn secondary sm" style={{ textDecoration: 'none' }}>
+              Sign in
+            </Link>
+          </div>
         </div>
       </header>
 
-      <main className="legal-doc">
+      <main id="main-content" className="legal-doc">
         <div>
-          <h1>Terms of Service</h1>
+          <p className="landing-eyebrow" style={{ marginBottom: 8 }}>
+            Prototype Notice
+          </p>
+          <h1>Terms of Use</h1>
           <p className="muted" style={{ marginTop: 6 }}>
-            Effective date: December 2026
+            Last updated: December 2026
           </p>
         </div>
 
-        <h2>1. Scope of Platform</h2>
+        <h2>1. Prototype Status</h2>
         <p>
-          OpportunityHub is a campus placement and internship workflow portal for registered students,
-          verified company recruiters, and institutional placement administrators. Access is restricted
-          to authorized participants of the hosting institution.
+          OpportunityHub is an independent software prototype built to model campus placement and
+          internship workflows. It is not affiliated with, operated by, or endorsed by any real
+          university, college, or employer. Do not treat listings, sample accounts, or statuses in a
+          demonstration environment as real employment offers.
         </p>
 
-        <h2>2. Account Accuracy and Academic Records</h2>
+        <h2>2. Accounts and Self-Reported Academic Details</h2>
         <p>
-          Students are responsible for providing accurate branch, CGPA, backlog counts, and resume
-          documents. Misrepresentation of academic credentials may result in application revocation
-          by placement administrators. All administrative overrides are permanently logged in the
-          application audit history.
+          Students may create an account and enter their branch, CGPA, backlog count, and a PDF
+          resume. In this prototype, academic details are self-reported and are not automatically
+          verified against an external registrar system. Recruiter and administrator accounts are
+          created by an administrator.
         </p>
 
-        <h2>3. Application Deadlines and Withdrawals</h2>
+        <h2>3. Applications, Deadlines, and Overrides</h2>
         <p>
-          Applications must be submitted before the published job deadline and require an eligible
-          academic profile plus an uploaded PDF resume. Students may withdraw active applications
-          prior to the deadline; recruiters and administrators manage selection stages thereafter.
+          Open opportunities require a matching academic profile, an uploaded PDF resume, and
+          submission before the closing deadline. Students may withdraw active applications before
+          the role deadline. Administrators may record manual exceptions or status overrides; every
+          override requires a written reason that is stored in the application history.
         </p>
 
         <h2>4. Recruiter Access Boundaries</h2>
         <p>
-          Recruiter accounts are strictly scoped to their assigned organization. Recruiters may only
-          inspect applications and download student resumes for candidates who have applied to jobs
-          posted by their company.
+          Recruiter accounts are limited to opportunities published by their assigned company.
+          Recruiters may review applicants and open resumes only for students who have applied to
+          their company&apos;s roles.
         </p>
 
-        <h2>5. Acceptable Use</h2>
+        <h2>5. Acceptable Use and Availability</h2>
         <p>
-          Automated credential stuffing, unauthorized cross-account access attempts, or uploading
-          non-PDF/malicious files is prohibited and subject to rate limiting and account suspension.
+          Please do not upload confidential personal documents, attempt unauthorized access to other
+          accounts, or send automated login bursts. Because this is a prototype provided as is, no
+          uptime guarantee, legal warranty, or long-term record preservation is promised.
         </p>
       </main>
 
