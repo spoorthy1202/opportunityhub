@@ -108,7 +108,6 @@ jobs:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/opportunityhub_e2e
       DATABASE_SSL: disable
       STORAGE_PROVIDER: local
-      PORT: 4000
       UPLOAD_DIR: /tmp/oh-ci-uploads
       JWT_ACCESS_SECRET: ci-access-secret-must-be-at-least-16-chars
       JWT_REFRESH_SECRET: ci-refresh-secret-must-be-at-least-16-chars
@@ -129,25 +128,73 @@ jobs:
       - run: npm --prefix backend run build
       - run: npm --prefix frontend ci
       - run: npm --prefix frontend run build
+        env:
+          NEXT_PUBLIC_API_URL: http://localhost:4000
       - run: npx --prefix frontend playwright install --with-deps chromium
       - name: Migrate, seed, start servers & run all Playwright E2E specs
         run: |
+          set -euo pipefail
           mkdir -p "$UPLOAD_DIR"
           node backend/dist/db/migrate.js
           node backend/dist/db/seed.js
-          node backend/dist/server.js > /tmp/api.log 2>&1 &
-          API_PID=$!
-          (cd frontend && node scripts/start-standalone.mjs) > /tmp/web.log 2>&1 &
-          WEB_PID=$!
-          trap "kill $API_PID $WEB_PID 2>/dev/null || true" EXIT
 
-          for i in $(seq 1 40); do
-            curl -sf http://localhost:4000/health/ready > /dev/null && break
+          dump_logs() {
+            echo "=== Backend log (sanitized) ==="
+            if [ -f /tmp/api.log ]; then
+              tail -n 100 /tmp/api.log | sed -E 's/(Bearer |password[^[:space:]]*|secret[^[:space:]]*|cookie[^[:space:]]*)/[REDACTED]/gi'
+            fi
+            echo "=== Frontend log (sanitized) ==="
+            if [ -f /tmp/web.log ]; then
+              tail -n 100 /tmp/web.log | sed -E 's/(Bearer |password[^[:space:]]*|secret[^[:space:]]*|cookie[^[:space:]]*)/[REDACTED]/gi'
+            fi
+          }
+
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              dump_logs
+            fi
+            kill "${API_PID:-}" "${WEB_PID:-}" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          PORT=4000 node backend/dist/server.js > /tmp/api.log 2>&1 &
+          API_PID=$!
+          (cd frontend && PORT=3000 HOSTNAME=127.0.0.1 node scripts/start-standalone.mjs) > /tmp/web.log 2>&1 &
+          WEB_PID=$!
+
+          API_READY=false
+          for i in $(seq 1 30); do
+            if ! kill -0 "$API_PID" 2>/dev/null; then
+              echo "Backend process exited prematurely before readiness."
+              exit 1
+            fi
+            if curl -sf http://localhost:4000/health/ready | grep -q '"db":"up"'; then
+              API_READY=true
+              break
+            fi
             sleep 1
           done
-          for i in $(seq 1 40); do
-            curl -sf http://localhost:3000/login > /dev/null && break
+          if [ "$API_READY" != "true" ]; then
+            echo "Backend did not become ready on http://localhost:4000/health/ready within 30s."
+            exit 1
+          fi
+
+          WEB_READY=false
+          for i in $(seq 1 30); do
+            if ! kill -0 "$WEB_PID" 2>/dev/null; then
+              echo "Frontend process exited prematurely before readiness."
+              exit 1
+            fi
+            if curl -sf http://localhost:3000/login > /dev/null; then
+              WEB_READY=true
+              break
+            fi
             sleep 1
           done
+          if [ "$WEB_READY" != "true" ]; then
+            echo "Frontend did not become ready on http://localhost:3000/login within 30s."
+            exit 1
+          fi
 
           npm --prefix frontend run test:e2e
