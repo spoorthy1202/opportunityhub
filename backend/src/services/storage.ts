@@ -11,19 +11,26 @@ import {
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { env } from '../config/env';
-import { badRequest, conflict } from '../utils/errors';
+import {
+  HttpError,
+  badRequest,
+  conflict,
+  payloadTooLarge,
+  serviceUnavailable,
+} from '../utils/errors';
 
 /**
  * Dual-provider PDF storage supporting:
  *  - `local` (default for local dev & CI): HMAC-signed local disk routes with atomic write-once (`wx`).
- *  - `s3` (AWS production): S3 presigned URLs via `@aws-sdk/client-s3` + `@aws-sdk/s3-request-presigner`.
+ *  - `s3` (AWS/S3-compatible production): S3 presigned URLs via `@aws-sdk/client-s3` + `@aws-sdk/s3-request-presigner`.
+ *
+ * Strictly isolated document prefixes:
+ *  - Resumes:           `staging/resumes/<studentId>/<uuid>.pdf` -> `resumes/<studentId>/<uuid>.pdf`
+ *  - Job Descriptions:  `staging/jds/<companyId>/<uuid>.pdf`     -> `jds/<companyId>/<uuid>.pdf`
+ *  - CGPA Support Docs: `staging/cgpa-docs/<studentId>/<uuid>.pdf` -> `cgpa-docs/<studentId>/<uuid>.pdf`
  *
  * Upload immutability & verification-race protection:
- *  1. Presigned PUT URLs are ONLY ever issued for temporary staging keys:
- *       - `staging/resumes/<studentId>/<uuid>.pdf`
- *       - `staging/jds/<companyId>/<uuid>.pdf`
- *     Confirmed prefixes (`resumes/*` and `jds/*`) NEVER receive presigned PUT URLs, so
- *     a previously issued upload URL can never overwrite a confirmed resume snapshot or JD PDF.
+ *  1. Presigned PUT URLs are ONLY ever issued for temporary `staging/*` keys.
  *  2. On S3, presigned PUT signs `IfNoneMatch: '*'` (write-once) AND promotion pins the
  *     exact `ETag` across `HeadObject` -> `GetObject(Range: 'bytes=0-3', IfMatch: etag)`
  *     -> `CopyObject(CopySourceIfMatch: etag)` into a fresh immutable confirmed key.
@@ -37,6 +44,8 @@ const CONFIRMED_RESUME_PATTERN = /^resumes\/[0-9a-f-]{36}\/[0-9a-f-]{36}\.pdf$/;
 const STAGING_RESUME_PATTERN = /^staging\/resumes\/[0-9a-f-]{36}\/[0-9a-f-]{36}\.pdf$/;
 const CONFIRMED_JD_PATTERN = /^jds\/[0-9a-f-]{36}\/[0-9a-f-]{36}\.pdf$/;
 const STAGING_JD_PATTERN = /^staging\/jds\/[0-9a-f-]{36}\/[0-9a-f-]{36}\.pdf$/;
+const CONFIRMED_CGPA_DOC_PATTERN = /^cgpa-docs\/[0-9a-f-]{36}\/[0-9a-f-]{36}\.pdf$/;
+const STAGING_CGPA_DOC_PATTERN = /^staging\/cgpa-docs\/[0-9a-f-]{36}\/[0-9a-f-]{36}\.pdf$/;
 
 export function isConfirmedResumeKey(key: string): boolean {
   return CONFIRMED_RESUME_PATTERN.test(key);
@@ -58,6 +67,24 @@ export function isJdKey(key: string): boolean {
   return CONFIRMED_JD_PATTERN.test(key) || STAGING_JD_PATTERN.test(key);
 }
 
+export function isConfirmedCgpaDocKey(key: string): boolean {
+  return CONFIRMED_CGPA_DOC_PATTERN.test(key);
+}
+
+export function isStagedCgpaDocKey(key: string): boolean {
+  return STAGING_CGPA_DOC_PATTERN.test(key);
+}
+
+export function isCgpaDocKey(key: string): boolean {
+  return CONFIRMED_CGPA_DOC_PATTERN.test(key) || STAGING_CGPA_DOC_PATTERN.test(key);
+}
+
+export function downloadFilenameForKey(key: string): string {
+  if (isJdKey(key)) return 'job-description.pdf';
+  if (isCgpaDocKey(key)) return 'cgpa-supporting-document.pdf';
+  return 'resume.pdf';
+}
+
 export function assertValidResumeKey(key: string) {
   if (!CONFIRMED_RESUME_PATTERN.test(key)) throw badRequest('Invalid resume file key');
 }
@@ -74,14 +101,30 @@ export function assertValidStagedJdKey(key: string) {
   if (!STAGING_JD_PATTERN.test(key)) throw badRequest('Invalid staged job description file key');
 }
 
+export function assertValidCgpaDocKey(key: string) {
+  if (!CONFIRMED_CGPA_DOC_PATTERN.test(key)) throw badRequest('Invalid supporting document file key');
+}
+
+export function assertValidStagedCgpaDocKey(key: string) {
+  if (!STAGING_CGPA_DOC_PATTERN.test(key)) throw badRequest('Invalid staged supporting document file key');
+}
+
 export function assertValidStagingKey(key: string) {
-  if (!STAGING_RESUME_PATTERN.test(key) && !STAGING_JD_PATTERN.test(key)) {
+  if (
+    !STAGING_RESUME_PATTERN.test(key) &&
+    !STAGING_JD_PATTERN.test(key) &&
+    !STAGING_CGPA_DOC_PATTERN.test(key)
+  ) {
     throw badRequest('Invalid staging upload key');
   }
 }
 
 export function assertValidConfirmedKey(key: string) {
-  if (!CONFIRMED_RESUME_PATTERN.test(key) && !CONFIRMED_JD_PATTERN.test(key)) {
+  if (
+    !CONFIRMED_RESUME_PATTERN.test(key) &&
+    !CONFIRMED_JD_PATTERN.test(key) &&
+    !CONFIRMED_CGPA_DOC_PATTERN.test(key)
+  ) {
     throw badRequest('Invalid confirmed file key');
   }
 }
@@ -91,7 +134,9 @@ export function assertValidKey(key: string) {
     !CONFIRMED_RESUME_PATTERN.test(key) &&
     !STAGING_RESUME_PATTERN.test(key) &&
     !CONFIRMED_JD_PATTERN.test(key) &&
-    !STAGING_JD_PATTERN.test(key)
+    !STAGING_JD_PATTERN.test(key) &&
+    !CONFIRMED_CGPA_DOC_PATTERN.test(key) &&
+    !STAGING_CGPA_DOC_PATTERN.test(key)
   ) {
     throw badRequest('Invalid file key');
   }
@@ -111,6 +156,14 @@ export function newJdKey(companyId: string) {
 
 export function newStagedJdKey(companyId: string) {
   return `staging/jds/${companyId}/${crypto.randomUUID()}.pdf`;
+}
+
+export function newCgpaDocKey(userId: string) {
+  return `cgpa-docs/${userId}/${crypto.randomUUID()}.pdf`;
+}
+
+export function newStagedCgpaDocKey(userId: string) {
+  return `staging/cgpa-docs/${userId}/${crypto.randomUUID()}.pdf`;
 }
 
 function sign(method: Method, key: string, expires: number) {
@@ -189,7 +242,7 @@ let cachedS3Deps: S3StorageDeps | null = null;
 function getS3Deps(): S3StorageDeps {
   if (cachedS3Deps) return cachedS3Deps;
   if (!env.S3_BUCKET || !env.AWS_REGION) {
-    throw new Error('AWS_REGION and S3_BUCKET are required when STORAGE_PROVIDER=s3');
+    throw serviceUnavailable('Document storage is not configured', 'STORAGE_UNAVAILABLE');
   }
   const client = new S3Client({
     region: env.AWS_REGION,
@@ -230,6 +283,14 @@ function isS3PreconditionFailed(err: any): boolean {
   return status === 412 || code === 'PreconditionFailed';
 }
 
+function mapUnexpectedStorageError(err: unknown): never {
+  if (err instanceof HttpError) throw err;
+  throw serviceUnavailable(
+    'Document storage is temporarily unavailable; please try again shortly',
+    'STORAGE_UNAVAILABLE'
+  );
+}
+
 function encodeCopySource(bucket: string, key: string): string {
   return `${bucket}/${key.split('/').map(encodeURIComponent).join('/')}`;
 }
@@ -244,19 +305,23 @@ export function createS3Adapter(deps: S3StorageDeps) {
         ContentType: 'application/pdf',
         IfNoneMatch: '*',
       });
-      const uploadUrl = await deps.presign(deps.client, cmd, { expiresIn: ttlSeconds });
-      return {
-        uploadUrl,
-        headers: {
-          'Content-Type': 'application/pdf',
-          'If-None-Match': '*',
-        },
-      };
+      try {
+        const uploadUrl = await deps.presign(deps.client, cmd, { expiresIn: ttlSeconds });
+        return {
+          uploadUrl,
+          headers: {
+            'Content-Type': 'application/pdf',
+            'If-None-Match': '*',
+          },
+        };
+      } catch (err) {
+        mapUnexpectedStorageError(err);
+      }
     },
 
     async createSignedDownloadUrl(confirmedKey: string, ttlSeconds = 120) {
       assertValidConfirmedKey(confirmedKey);
-      const filename = isJdKey(confirmedKey) ? 'job-description.pdf' : 'resume.pdf';
+      const filename = downloadFilenameForKey(confirmedKey);
       const cmd = new GetObjectCommand({
         Bucket: deps.bucket,
         Key: confirmedKey,
@@ -264,7 +329,11 @@ export function createS3Adapter(deps: S3StorageDeps) {
         ResponseContentDisposition: `inline; filename="${filename}"`,
         ResponseCacheControl: 'private, no-store',
       });
-      return deps.presign(deps.client, cmd, { expiresIn: ttlSeconds });
+      try {
+        return await deps.presign(deps.client, cmd, { expiresIn: ttlSeconds });
+      } catch (err) {
+        mapUnexpectedStorageError(err);
+      }
     },
 
     async confirmedFileExists(confirmedKey: string): Promise<boolean> {
@@ -276,7 +345,7 @@ export function createS3Adapter(deps: S3StorageDeps) {
         return true;
       } catch (err) {
         if (isS3NotFound(err)) return false;
-        throw err;
+        mapUnexpectedStorageError(err);
       }
     },
 
@@ -295,15 +364,15 @@ export function createS3Adapter(deps: S3StorageDeps) {
         );
       } catch (err) {
         if (isS3NotFound(err)) throw badRequest('File was not uploaded');
-        throw err;
+        mapUnexpectedStorageError(err);
       }
 
       const contentLength = Number(head?.ContentLength ?? 0);
       const etag = typeof head?.ETag === 'string' && head.ETag.length > 0 ? head.ETag : null;
       if (!etag) throw badRequest('Uploaded file could not be verified');
-      if (contentLength <= 0) throw badRequest('Uploaded file is empty');
+      if (contentLength <= 0) throw badRequest('Uploaded file is empty', undefined, 'INVALID_PDF');
       if (contentLength > MAX_PDF_BYTES) {
-        throw badRequest('Uploaded PDF exceeds the 5 MB size limit');
+        throw payloadTooLarge('Uploaded PDF exceeds the 5 MB size limit', 'FILE_TOO_LARGE');
       }
 
       let getRes: any;
@@ -321,12 +390,12 @@ export function createS3Adapter(deps: S3StorageDeps) {
           throw conflict('Uploaded file changed during verification; please upload again');
         }
         if (isS3NotFound(err)) throw badRequest('File was not uploaded');
-        throw err;
+        mapUnexpectedStorageError(err);
       }
 
       const magic = await readBodyBytes(getRes?.Body);
       if (magic.subarray(0, 4).toString() !== '%PDF') {
-        throw badRequest('File is not a valid PDF');
+        throw badRequest('File is not a valid PDF', undefined, 'INVALID_PDF');
       }
 
       try {
@@ -344,11 +413,11 @@ export function createS3Adapter(deps: S3StorageDeps) {
         if (isS3PreconditionFailed(err)) {
           throw conflict('Uploaded file changed during confirmation; please upload again');
         }
-        throw err;
+        mapUnexpectedStorageError(err);
       }
 
       // Best-effort cleanup of the consumed temporary staging object.
-      // Confirmed prefixes (`resumes/*`, `jds/*`) are never deleted.
+      // Confirmed prefixes (`resumes/*`, `jds/*`, `cgpa-docs/*`) are never deleted.
       try {
         await deps.client.send(
           new DeleteObjectCommand({ Bucket: deps.bucket, Key: stagingKey })
@@ -409,9 +478,13 @@ export async function promoteStagedPdf(
   const srcPath = filePathFor(stagingKey);
   if (!fs.existsSync(srcPath)) throw badRequest('File was not uploaded');
   const data = fs.readFileSync(srcPath);
-  if (data.length === 0) throw badRequest('Uploaded file is empty');
-  if (data.length > MAX_PDF_BYTES) throw badRequest('Uploaded PDF exceeds the 5 MB size limit');
-  if (data.subarray(0, 4).toString() !== '%PDF') throw badRequest('File is not a valid PDF');
+  if (data.length === 0) throw badRequest('Uploaded file is empty', undefined, 'INVALID_PDF');
+  if (data.length > MAX_PDF_BYTES) {
+    throw payloadTooLarge('Uploaded PDF exceeds the 5 MB size limit', 'FILE_TOO_LARGE');
+  }
+  if (data.subarray(0, 4).toString() !== '%PDF') {
+    throw badRequest('File is not a valid PDF', undefined, 'INVALID_PDF');
+  }
 
   const dstPath = filePathFor(targetConfirmedKey);
   fs.mkdirSync(path.dirname(dstPath), { recursive: true });

@@ -95,8 +95,13 @@ function StudentDashboard() {
             <span className="metric-value">{profile.branch}</span>
           </div>
           <div className="metric-cell">
-            <span className="metric-label">CGPA</span>
+            <span className="metric-label">Verified CGPA</span>
             <span className="metric-value">{profile.cgpa.toFixed(2)}</span>
+            {profile.pendingCgpaRequest && (
+              <span className="muted" style={{ fontSize: '0.75rem', marginTop: 2 }}>
+                Change in progress ({profile.pendingCgpaRequest.requestedCgpa.toFixed(2)})
+              </span>
+            )}
           </div>
           <div className="metric-cell">
             <span className="metric-label">Active Backlogs</span>
@@ -150,6 +155,7 @@ function StudentDashboard() {
           <StudentProfilePanel
             studentId={user.id}
             profile={profile}
+            refreshKey={refreshKey}
             onProfileUpdated={(msg) => handleMutation(msg)}
           />
         </div>

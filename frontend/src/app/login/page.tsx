@@ -2,6 +2,7 @@
 
 import { FormEvent, Suspense, useEffect, useState } from 'react';
 import Link from 'next/link';
+import { BrandLogo } from '@/components/BrandLogo';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useAuth } from '@/components/AuthProvider';
 import Footer from '@/components/Footer';
@@ -147,8 +148,7 @@ function LoginContent() {
       <header className="nav">
         <div className="nav-inner">
           <Link href="/" className="brand">
-            <span className="brand-mark">OH</span>
-            <span className="brand-name">OpportunityHub</span>
+            <BrandLogo />
           </Link>
           <nav className="nav-links" aria-label="Primary">
             <Link href="/" className="nav-link">

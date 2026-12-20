@@ -1,5 +1,7 @@
-# Portable production Docker Compose template (e.g., for an EC2 Docker host with
-# external Amazon RDS PostgreSQL 16 + Amazon S3).
+# Optional self-hosted production template (any Docker host with an external
+# PostgreSQL 16 database and S3-compatible object storage, e.g. Amazon RDS + S3).
+# This is an alternative to the planned Vercel + Render setup in deploy/README.md
+# and has not been deployed.
 # Supply all required secrets via a non-committed `.env.production` file or host env.
 # Does NOT run demo `seed.js` — initialize the first admin once with `dist/db/bootstrapAdmin.js`.
 

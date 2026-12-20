@@ -17,27 +17,32 @@ import { AuthRateLimitOptions, createAuthRateLimiter } from '../middleware/rateL
 
 export const REFRESH_COOKIE = 'oh_refresh';
 
-function refreshCookieOptions(): CookieOptions {
+function refreshCookieOptions(cookiePath: string): CookieOptions {
   const secure = env.COOKIE_SECURE ?? env.NODE_ENV === 'production';
   return {
     httpOnly: true,
     secure,
     sameSite: env.COOKIE_SAME_SITE,
-    path: '/auth',
+    path: cookiePath,
     maxAge: env.REFRESH_TTL_DAYS * 86400_000,
   };
 }
 
-function setRefreshCookie(res: Response, token: string) {
-  res.cookie(REFRESH_COOKIE, token, refreshCookieOptions());
+function setRefreshCookie(res: Response, token: string, cookiePath: string) {
+  res.cookie(REFRESH_COOKIE, token, refreshCookieOptions(cookiePath));
 }
 
-function clearRefreshCookie(res: Response) {
-  const { maxAge: _maxAge, ...opts } = refreshCookieOptions();
+function clearRefreshCookie(res: Response, cookiePath: string) {
+  const { maxAge: _maxAge, ...opts } = refreshCookieOptions(cookiePath);
   res.clearCookie(REFRESH_COOKIE, opts);
 }
 
-async function buildSessionResponse(res: Response, userId: string, preIssuedRefreshToken?: string) {
+async function buildSessionResponse(
+  res: Response,
+  userId: string,
+  cookiePath: string,
+  preIssuedRefreshToken?: string
+) {
   const u = await queryOne<{
     id: string;
     role: AuthUser['role'];
@@ -48,7 +53,7 @@ async function buildSessionResponse(res: Response, userId: string, preIssuedRefr
   if (!u) throw unauthorized('User no longer exists');
   const authUser: AuthUser = { id: u.id, role: u.role, companyId: u.company_id };
   const refreshToken = preIssuedRefreshToken ?? (await issueRefreshToken(u.id));
-  setRefreshCookie(res, refreshToken);
+  setRefreshCookie(res, refreshToken, cookiePath);
   return {
     accessToken: signAccessToken(authUser),
     user: { id: u.id, name: u.name, email: u.email, role: u.role, companyId: u.company_id },
@@ -73,12 +78,14 @@ const loginSchema = z.object({ email: z.string().trim().email(), password: z.str
 export interface AuthRouterOptions {
   rateLimit?: AuthRateLimitOptions;
   csrf?: CsrfOptions;
+  cookiePath?: string;
 }
 
 export function createAuthRouter(opts: AuthRouterOptions = {}) {
   const router = Router();
   const authLimiter = createAuthRateLimiter(opts.rateLimit);
   const requireTrustedOrigin = createTrustedOriginMiddleware(opts.csrf);
+  const cookiePath = opts.cookiePath ?? env.COOKIE_PATH;
 
   // Self-registration is for students only. Recruiters/admins are created by an admin.
   router.post(
@@ -108,7 +115,7 @@ export function createAuthRouter(opts: AuthRouterOptions = {}) {
         if (isPgUniqueViolation(err)) throw conflict('Email already registered');
         throw err;
       }
-      res.status(201).json(await buildSessionResponse(res, userId));
+      res.status(201).json(await buildSessionResponse(res, userId, cookiePath));
     })
   );
 
@@ -123,7 +130,7 @@ export function createAuthRouter(opts: AuthRouterOptions = {}) {
       );
       // Same error for unknown email and bad password to avoid user enumeration.
       if (!u || !(await bcrypt.compare(b.password, u.password_hash))) throw unauthorized('Invalid credentials');
-      res.json(await buildSessionResponse(res, u.id));
+      res.json(await buildSessionResponse(res, u.id, cookiePath));
     })
   );
 
@@ -137,9 +144,9 @@ export function createAuthRouter(opts: AuthRouterOptions = {}) {
       }
       try {
         const rotated = await rotateRefreshToken(refreshToken);
-        res.json(await buildSessionResponse(res, rotated.userId, rotated.refreshToken));
+        res.json(await buildSessionResponse(res, rotated.userId, cookiePath, rotated.refreshToken));
       } catch (err) {
-        clearRefreshCookie(res);
+        clearRefreshCookie(res, cookiePath);
         throw err;
       }
     })
@@ -153,7 +160,7 @@ export function createAuthRouter(opts: AuthRouterOptions = {}) {
       if (typeof refreshToken === 'string' && refreshToken.length >= 10) {
         await revokeRefreshToken(refreshToken);
       }
-      clearRefreshCookie(res);
+      clearRefreshCookie(res, cookiePath);
       res.status(204).end();
     })
   );

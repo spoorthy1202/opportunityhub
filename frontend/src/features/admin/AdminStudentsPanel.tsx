@@ -92,7 +92,7 @@ export function AdminStudentsPanel({
       <FilterBar
         search={{
           label: 'Search students',
-          placeholder: 'Name or email...',
+          placeholder: 'Name, email, or reg. no...',
           value: searchInput,
           onChange: setSearchInput,
         }}
@@ -156,10 +156,14 @@ export function AdminStudentsPanel({
                   <td>
                     <strong>{s.name}</strong>
                     <div className="muted" style={{ fontSize: '0.82rem' }}>
+                      {s.registrationNumber ? `${s.registrationNumber} · ` : ''}
                       {s.email}
                     </div>
                   </td>
-                  <td className="mono">{s.branch}</td>
+                  <td className="mono">
+                    {s.branch}
+                    {s.graduationYear ? ` · ${s.graduationYear}` : ''}
+                  </td>
                   <td className="num">{s.cgpa.toFixed(2)}</td>
                   <td className="num">{s.backlogs}</td>
                   <td>

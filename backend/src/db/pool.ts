@@ -40,7 +40,7 @@ export async function queryOne<T extends QueryResultRow = Record<string, unknown
   return rows[0] ?? null;
 }
 
-/** Runs fn inside a transaction; commits on success, rolls back on throw. */
+/** Runs fn inside a transaction; commits on success, rolls back cleanly on throw. */
 export async function withTx<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
   try {
@@ -49,7 +49,18 @@ export async function withTx<T>(fn: (client: PoolClient) => Promise<T>): Promise
     await client.query('COMMIT');
     return out;
   } catch (err) {
-    await client.query('ROLLBACK');
+    try {
+      await client.query('ROLLBACK');
+    } catch (rollbackErr) {
+      console.error(
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          level: 'error',
+          message: 'Transaction rollback failed',
+          detail: rollbackErr instanceof Error ? rollbackErr.message : 'Unknown rollback error',
+        })
+      );
+    }
     throw err;
   } finally {
     client.release();

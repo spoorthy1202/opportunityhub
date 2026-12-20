@@ -4,6 +4,7 @@ import { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useAuth } from './AuthProvider';
+import { BrandLogo } from './BrandLogo';
 
 export default function Nav() {
   const { user, logout } = useAuth();
@@ -19,8 +20,7 @@ export default function Nav() {
         <div className="nav-inner">
           <div className="nav-links">
             <Link href={user ? `/${user.role}` : '/'} className="brand">
-              <span className="brand-mark">OH</span>
-              <span className="brand-name">OpportunityHub</span>
+              <BrandLogo />
             </Link>
             {user && (
               <Link href="/" className="nav-link">

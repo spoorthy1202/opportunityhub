@@ -73,6 +73,7 @@ interface ApplicantRow {
   email: string;
   branch: string;
   cgpa: number;
+  appliedCgpa: number | null;
   backlogs: number;
   hasResume: boolean;
   firstPreferenceProfileId: string | null;
@@ -795,7 +796,8 @@ export async function listApplicantsForJob(user: AuthUser, rawJobId: string, raw
   // Role preference titles preserve the submitted snapshot (with COALESCE fallback).
   const rows = await query<ApplicantRow>(
     `SELECT a.id, a.status, a.created_at AS "appliedAt", a.updated_at AS "updatedAt",
-            u.id AS "studentId", u.name, u.email, sp.branch, sp.cgpa::float AS cgpa, sp.backlogs,
+            u.id AS "studentId", u.name, u.email, sp.branch, sp.cgpa::float AS cgpa,
+            a.cgpa_snapshot::float AS "appliedCgpa", sp.backlogs,
             (a.resume_key IS NOT NULL) AS "hasResume",
             a.first_preference_profile_id AS "firstPreferenceProfileId",
             COALESCE(a.first_preference_title_snapshot, fp.title) AS "firstPreferenceTitle",

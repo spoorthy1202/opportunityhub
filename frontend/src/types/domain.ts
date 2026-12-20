@@ -59,6 +59,46 @@ export interface PaginatedResponse<T> {
   pagination: PaginationMeta;
 }
 
+export type CgpaRequestStatus = 'pending' | 'approved' | 'rejected' | 'withdrawn';
+
+export interface PendingCgpaRequestSummary {
+  id: string;
+  previousCgpa: number;
+  requestedCgpa: number;
+  reason: string;
+  hasDocument: boolean;
+  status: CgpaRequestStatus;
+  createdAt: string;
+}
+
+export interface StudentCgpaRequest {
+  id: string;
+  previousCgpa: number;
+  requestedCgpa: number;
+  reason: string;
+  hasDocument: boolean;
+  status: CgpaRequestStatus;
+  reviewNote: string | null;
+  reviewedByName: string | null;
+  createdAt: string;
+  reviewedAt: string | null;
+  updatedAt: string;
+}
+
+export interface AdminCgpaRequest extends StudentCgpaRequest {
+  studentId: string;
+  studentName: string;
+  studentEmail: string;
+  registrationNumber: string | null;
+  branch: string;
+  graduationYear: number | null;
+  currentVerifiedCgpa: number;
+}
+
+export interface AdminCgpaRequestsResponse extends PaginatedResponse<AdminCgpaRequest> {
+  pendingCount: number;
+}
+
 export interface StudentProfile {
   name: string;
   email: string;
@@ -66,6 +106,9 @@ export interface StudentProfile {
   cgpa: number;
   backlogs: number;
   resumeKey: string | null;
+  registrationNumber?: string | null;
+  graduationYear?: number | null;
+  pendingCgpaRequest?: PendingCgpaRequestSummary | null;
 }
 
 export interface CriterionResult {
@@ -133,6 +176,7 @@ export interface JobApplicant {
   email: string;
   branch: string;
   cgpa: number;
+  appliedCgpa?: number | null;
   backlogs: number;
   hasResume?: boolean;
   firstPreferenceProfileId?: string | null;
@@ -209,6 +253,8 @@ export interface AdminStudentRow {
   branch: string;
   cgpa: number;
   backlogs: number;
+  registrationNumber?: string | null;
+  graduationYear?: number | null;
 }
 
 export interface AdminApplicationRow {
@@ -257,5 +303,10 @@ export interface AdminApplicationsQuery extends PaginationQuery {
 
 export interface AdminStudentsQuery extends PaginationQuery {
   branch?: string;
+  search?: string;
+}
+
+export interface AdminCgpaRequestsQuery extends PaginationQuery {
+  status?: CgpaRequestStatus | '';
   search?: string;
 }

@@ -1,32 +1,38 @@
 'use client';
 
-import { FormEvent, useEffect, useRef, useState } from 'react';
-import { AlertBanner } from '@/components/ui';
-import { ApiError, openResume, updateStudentProfile, uploadResume } from '@/lib/api';
-import type { StudentProfile } from '@/types/domain';
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { AlertBanner, EmptyState, Modal, TableSkeleton } from '@/components/ui';
+import {
+  ApiError,
+  getApiErrorMessage,
+  listMyCgpaRequests,
+  openCgpaSupportingDoc,
+  openResume,
+  updateStudentProfile,
+  uploadResume,
+  withdrawCgpaRequest,
+} from '@/lib/api';
+import type { CgpaRequestStatus, StudentCgpaRequest, StudentProfile } from '@/types/domain';
+import { StudentCgpaRequestModal } from './StudentCgpaRequestModal';
 
 interface StudentProfilePanelProps {
   studentId: string;
   profile: StudentProfile;
+  refreshKey?: number;
   onProfileUpdated: (message: string) => Promise<void> | void;
 }
 
 interface ProfileErrors {
   branch?: string;
-  cgpa?: string;
   backlogs?: string;
 }
 
 const MAX_PDF_BYTES = 5 * 1024 * 1024;
 
-function validateProfile(values: { branch: string; cgpa: string; backlogs: string }): ProfileErrors {
+function validateProfile(values: { branch: string; backlogs: string }): ProfileErrors {
   const errs: ProfileErrors = {};
   if (values.branch.trim().length < 1) {
     errs.branch = 'Enter your academic branch.';
-  }
-  const parsedCgpa = Number(values.cgpa);
-  if (values.cgpa.trim() === '' || Number.isNaN(parsedCgpa) || parsedCgpa < 0 || parsedCgpa > 10) {
-    errs.cgpa = 'CGPA must be between 0.00 and 10.00.';
   }
   const parsedBacklogs = Number(values.backlogs);
   if (
@@ -40,13 +46,48 @@ function validateProfile(values: { branch: string; cgpa: string; backlogs: strin
   return errs;
 }
 
+function formatDate(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  return new Date(iso).toLocaleDateString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
+function cgpaStatusLabel(status: CgpaRequestStatus): string {
+  switch (status) {
+    case 'pending':
+      return 'CGPA change in progress';
+    case 'approved':
+      return 'Approved';
+    case 'rejected':
+      return 'Rejected';
+    case 'withdrawn':
+      return 'Withdrawn';
+  }
+}
+
+function cgpaStatusClass(status: CgpaRequestStatus): string {
+  switch (status) {
+    case 'approved':
+      return 'tag-pass';
+    case 'rejected':
+      return 'tag-fail';
+    case 'pending':
+      return 'badge status-interview';
+    case 'withdrawn':
+      return 'badge status-withdrawn';
+  }
+}
+
 export function StudentProfilePanel({
   studentId,
   profile,
+  refreshKey = 0,
   onProfileUpdated,
 }: StudentProfilePanelProps) {
   const [branch, setBranch] = useState(profile.branch);
-  const [cgpa, setCgpa] = useState(String(profile.cgpa));
   const [backlogs, setBacklogs] = useState(String(profile.backlogs));
   const [fieldErrors, setFieldErrors] = useState<ProfileErrors>({});
   const [error, setError] = useState('');
@@ -54,19 +95,48 @@ export function StudentProfilePanel({
   const [uploading, setUploading] = useState(false);
   const [openingPreview, setOpeningPreview] = useState(false);
 
+  const [cgpaModalOpen, setCgpaModalOpen] = useState(false);
+  const [withdrawConfirmId, setWithdrawConfirmId] = useState<string | null>(null);
+  const [withdrawing, setWithdrawing] = useState(false);
+  const [openingDocId, setOpeningDocId] = useState<string | null>(null);
+
+  const [requests, setRequests] = useState<StudentCgpaRequest[]>([]);
+  const [loadingRequests, setLoadingRequests] = useState(true);
+  const [requestsError, setRequestsError] = useState('');
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setBranch(profile.branch);
-    setCgpa(String(profile.cgpa));
     setBacklogs(String(profile.backlogs));
   }, [profile]);
+
+  const loadRequests = useCallback(async (signal?: AbortSignal) => {
+    setLoadingRequests(true);
+    setRequestsError('');
+    try {
+      const res = await listMyCgpaRequests({ page: 1, limit: 20 }, signal);
+      if (signal?.aborted) return;
+      setRequests(res.data);
+    } catch (err) {
+      if (signal?.aborted) return;
+      setRequestsError(getApiErrorMessage(err, 'Unable to load CGPA change request history.'));
+    } finally {
+      if (!signal?.aborted) setLoadingRequests(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadRequests(controller.signal);
+    return () => controller.abort();
+  }, [loadRequests, refreshKey]);
 
   async function handleSaveProfile(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (saving) return;
 
-    const errs = validateProfile({ branch, cgpa, backlogs });
+    const errs = validateProfile({ branch, backlogs });
     setFieldErrors(errs);
     if (Object.keys(errs).length > 0) return;
 
@@ -75,7 +145,6 @@ export function StudentProfilePanel({
     try {
       await updateStudentProfile({
         branch: branch.trim(),
-        cgpa: Number(cgpa),
         backlogs: Number(backlogs),
       });
       await onProfileUpdated('Academic profile updated.');
@@ -127,15 +196,57 @@ export function StudentProfilePanel({
     }
   }
 
+  async function handleOpenSupportingDoc(requestId: string) {
+    if (openingDocId) return;
+    setError('');
+    setOpeningDocId(requestId);
+    try {
+      await openCgpaSupportingDoc(requestId);
+    } catch (err) {
+      setError(getApiErrorMessage(err, 'Unable to open supporting academic document.'));
+    } finally {
+      setOpeningDocId(null);
+    }
+  }
+
+  async function handleConfirmWithdraw() {
+    if (!withdrawConfirmId || withdrawing) return;
+    setError('');
+    setWithdrawing(true);
+    try {
+      await withdrawCgpaRequest(withdrawConfirmId);
+      setWithdrawConfirmId(null);
+      await onProfileUpdated('CGPA change request withdrawn.');
+      await loadRequests();
+    } catch (err) {
+      setWithdrawConfirmId(null);
+      setError(getApiErrorMessage(err, 'Unable to withdraw CGPA change request.'));
+    } finally {
+      setWithdrawing(false);
+    }
+  }
+
+  const pendingReq =
+    profile.pendingCgpaRequest ?? requests.find((r) => r.status === 'pending') ?? null;
+
   return (
     <div className="stack" style={{ gap: 20 }}>
       {error && <AlertBanner kind="error" message={error} onDismiss={() => setError('')} />}
 
       <section className="panel" aria-labelledby="student-profile-heading">
         <div className="panel-header">
-          <h2 id="student-profile-heading" className="panel-title">
-            Academic Profile
-          </h2>
+          <div>
+            <h2 id="student-profile-heading" className="panel-title">
+              Academic Profile
+            </h2>
+            {(profile.registrationNumber || profile.graduationYear) && (
+              <div className="muted mono" style={{ fontSize: '0.82rem', marginTop: 2 }}>
+                {profile.registrationNumber ?? ''}
+                {profile.registrationNumber && profile.graduationYear ? ' · ' : ''}
+                {profile.graduationYear ? `Class of ${profile.graduationYear}` : ''}
+              </div>
+            )}
+          </div>
           <span className="muted">{profile.email}</span>
         </div>
         <div className="panel-body">
@@ -157,26 +268,29 @@ export function StudentProfilePanel({
               )}
             </label>
 
-            <label>
-              CGPA
-              <input
-                name="cgpa"
-                type="number"
-                step="0.01"
-                min="0"
-                max="10"
-                value={cgpa}
-                onChange={(e) => setCgpa(e.target.value)}
-                aria-invalid={Boolean(fieldErrors.cgpa)}
-                aria-describedby={fieldErrors.cgpa ? 'profile-err-cgpa' : undefined}
-                required
-              />
-              {fieldErrors.cgpa && (
-                <span id="profile-err-cgpa" className="field-error">
-                  {fieldErrors.cgpa}
+            <div>
+              <span style={{ display: 'block', fontWeight: 500, marginBottom: 6 }}>
+                Verified CGPA
+              </span>
+              <div
+                className="row-between"
+                style={{
+                  padding: '8px 12px',
+                  border: '1px solid var(--border)',
+                  background: 'var(--bg-subtle, #f7f5f0)',
+                }}
+              >
+                <strong className="mono" data-testid="verified-cgpa-value">
+                  {profile.cgpa.toFixed(2)}
+                </strong>
+                <span className="muted" style={{ fontSize: '0.78rem' }}>
+                  Admin-verified
                 </span>
-              )}
-            </label>
+              </div>
+              <span className="muted" style={{ fontSize: '0.78rem', display: 'block', marginTop: 4 }}>
+                CGPA cannot be edited directly. Submit a change request below for approval.
+              </span>
+            </div>
 
             <label>
               Backlogs
@@ -204,6 +318,169 @@ export function StudentProfilePanel({
               </button>
             </div>
           </form>
+        </div>
+      </section>
+
+      <section className="panel" aria-labelledby="student-cgpa-heading">
+        <div className="panel-header">
+          <div>
+            <h2 id="student-cgpa-heading" className="panel-title">
+              CGPA Verification & Change Requests
+            </h2>
+            <p className="muted" style={{ margin: '2px 0 0', fontSize: '0.84rem' }}>
+              Request an academic correction or semester CGPA update for placement-cell approval.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn secondary sm"
+            disabled={Boolean(pendingReq)}
+            onClick={() => setCgpaModalOpen(true)}
+            title={
+              pendingReq
+                ? 'You already have a CGPA change request in progress. Withdraw it first to submit another.'
+                : undefined
+            }
+          >
+            Request CGPA Change
+          </button>
+        </div>
+
+        <div className="panel-body stack" style={{ gap: 16 }}>
+          {pendingReq && (
+            <div
+              role="status"
+              aria-label="Pending CGPA change request"
+              style={{
+                padding: 14,
+                border: '1px solid var(--border-strong, #c5bfb2)',
+                background: 'var(--bg-subtle, #f7f5f0)',
+              }}
+              className="stack"
+            >
+              <div className="row-between">
+                <div className="row" style={{ gap: 10 }}>
+                  <span className="badge status-interview">CGPA change in progress</span>
+                  <span className="muted" style={{ fontSize: '0.82rem' }}>
+                    Submitted {formatDate(pendingReq.createdAt)}
+                  </span>
+                </div>
+                <div className="row" style={{ gap: 8 }}>
+                  {pendingReq.hasDocument && (
+                    <button
+                      type="button"
+                      className="btn secondary sm"
+                      disabled={openingDocId === pendingReq.id}
+                      onClick={() => handleOpenSupportingDoc(pendingReq.id)}
+                    >
+                      {openingDocId === pendingReq.id ? 'Opening...' : 'View supporting PDF'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn danger sm"
+                    disabled={withdrawing}
+                    onClick={() => setWithdrawConfirmId(pendingReq.id)}
+                  >
+                    Withdraw request
+                  </button>
+                </div>
+              </div>
+
+              <div className="row" style={{ gap: 24, flexWrap: 'wrap' }}>
+                <div>
+                  <span className="muted" style={{ fontSize: '0.78rem', display: 'block' }}>
+                    Verified CGPA (active)
+                  </span>
+                  <strong className="mono">{profile.cgpa.toFixed(2)}</strong>
+                </div>
+                <div>
+                  <span className="muted" style={{ fontSize: '0.78rem', display: 'block' }}>
+                    Requested CGPA (pending)
+                  </span>
+                  <strong className="mono">{pendingReq.requestedCgpa.toFixed(2)}</strong>
+                </div>
+                <div style={{ flex: 1, minWidth: 200 }}>
+                  <span className="muted" style={{ fontSize: '0.78rem', display: 'block' }}>
+                    Reason
+                  </span>
+                  <span>{pendingReq.reason}</span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {requestsError && (
+            <AlertBanner kind="error" message={requestsError} onDismiss={() => setRequestsError('')} />
+          )}
+
+          {loadingRequests ? (
+            <TableSkeleton rows={2} />
+          ) : requests.length === 0 ? (
+            <EmptyState
+              title="No CGPA change requests yet"
+              description="If your latest semester results or revaluation updated your CGPA, submit a request above."
+            />
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Submitted</th>
+                    <th className="num">Previous</th>
+                    <th className="num">Requested</th>
+                    <th>Reason</th>
+                    <th>Status</th>
+                    <th>Review Note</th>
+                    <th>Document</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {requests.map((r) => (
+                    <tr key={r.id}>
+                      <td className="mono">{formatDate(r.createdAt)}</td>
+                      <td className="num">{r.previousCgpa.toFixed(2)}</td>
+                      <td className="num">{r.requestedCgpa.toFixed(2)}</td>
+                      <td>{r.reason}</td>
+                      <td>
+                        <span className={cgpaStatusClass(r.status)}>{cgpaStatusLabel(r.status)}</span>
+                      </td>
+                      <td>
+                        {r.reviewNote ? (
+                          <div>
+                            <span>{r.reviewNote}</span>
+                            {r.reviewedByName && (
+                              <div className="muted" style={{ fontSize: '0.78rem' }}>
+                                {r.reviewedByName} · {formatDate(r.reviewedAt)}
+                              </div>
+                            )}
+                          </div>
+                        ) : r.reviewedAt ? (
+                          <span className="muted">Reviewed {formatDate(r.reviewedAt)}</span>
+                        ) : (
+                          <span className="muted">—</span>
+                        )}
+                      </td>
+                      <td>
+                        {r.hasDocument ? (
+                          <button
+                            type="button"
+                            className="btn secondary sm"
+                            disabled={openingDocId === r.id}
+                            onClick={() => handleOpenSupportingDoc(r.id)}
+                          >
+                            {openingDocId === r.id ? 'Opening...' : 'PDF'}
+                          </button>
+                        ) : (
+                          <span className="muted">None</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       </section>
 
@@ -258,6 +535,49 @@ export function StudentProfilePanel({
           </div>
         </div>
       </section>
+
+      <StudentCgpaRequestModal
+        open={cgpaModalOpen}
+        currentVerifiedCgpa={profile.cgpa}
+        onClose={() => setCgpaModalOpen(false)}
+        onSubmitted={async () => {
+          await onProfileUpdated('CGPA change request submitted for administrator review.');
+          await loadRequests();
+        }}
+      />
+
+      <Modal
+        open={Boolean(withdrawConfirmId)}
+        title="Withdraw CGPA change request"
+        onClose={() => {
+          if (!withdrawing) setWithdrawConfirmId(null);
+        }}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn secondary"
+              disabled={withdrawing}
+              onClick={() => setWithdrawConfirmId(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn danger"
+              disabled={withdrawing}
+              onClick={handleConfirmWithdraw}
+            >
+              {withdrawing ? 'Withdrawing...' : 'Confirm withdrawal'}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0 }}>
+          Withdraw your pending CGPA change request? The withdrawn entry will remain in your
+          request history, and you will be able to submit a new request immediately.
+        </p>
+      </Modal>
     </div>
   );
 }

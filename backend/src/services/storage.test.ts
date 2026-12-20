@@ -15,16 +15,21 @@ process.env.JWT_ACCESS_SECRET ??= 'test-access-secret-at-least-16-chars';
 process.env.JWT_REFRESH_SECRET ??= 'test-refresh-secret-at-least-16-chars';
 process.env.UPLOAD_SIGNING_SECRET ??= 'test-upload-secret-at-least-16-chars';
 
-test('key validators enforce strict staging vs confirmed and resume vs JD prefix isolation', async () => {
+test('key validators enforce strict staging vs confirmed and resume vs JD vs cgpa-docs prefix isolation', async () => {
   const {
+    assertValidCgpaDocKey,
     assertValidConfirmedKey,
     assertValidJdKey,
     assertValidKey,
     assertValidResumeKey,
     assertValidStagingKey,
+    downloadFilenameForKey,
+    isCgpaDocKey,
     isJdKey,
+    newCgpaDocKey,
     newJdKey,
     newResumeKey,
+    newStagedCgpaDocKey,
     newStagedJdKey,
     newStagedResumeKey,
   } = await import('./storage');
@@ -33,34 +38,53 @@ test('key validators enforce strict staging vs confirmed and resume vs JD prefix
   const stagedResumeKey = newStagedResumeKey(crypto.randomUUID());
   const jdKey = newJdKey(crypto.randomUUID());
   const stagedJdKey = newStagedJdKey(crypto.randomUUID());
+  const cgpaDocKey = newCgpaDocKey(crypto.randomUUID());
+  const stagedCgpaDocKey = newStagedCgpaDocKey(crypto.randomUUID());
 
   assert.doesNotThrow(() => assertValidKey(resumeKey));
   assert.doesNotThrow(() => assertValidKey(stagedResumeKey));
   assert.doesNotThrow(() => assertValidKey(jdKey));
   assert.doesNotThrow(() => assertValidKey(stagedJdKey));
+  assert.doesNotThrow(() => assertValidKey(cgpaDocKey));
+  assert.doesNotThrow(() => assertValidKey(stagedCgpaDocKey));
 
   assert.doesNotThrow(() => assertValidResumeKey(resumeKey));
   assert.doesNotThrow(() => assertValidJdKey(jdKey));
+  assert.doesNotThrow(() => assertValidCgpaDocKey(cgpaDocKey));
   assert.doesNotThrow(() => assertValidStagingKey(stagedResumeKey));
   assert.doesNotThrow(() => assertValidStagingKey(stagedJdKey));
+  assert.doesNotThrow(() => assertValidStagingKey(stagedCgpaDocKey));
   assert.doesNotThrow(() => assertValidConfirmedKey(resumeKey));
   assert.doesNotThrow(() => assertValidConfirmedKey(jdKey));
+  assert.doesNotThrow(() => assertValidConfirmedKey(cgpaDocKey));
 
   assert.equal(isJdKey(jdKey), true);
   assert.equal(isJdKey(stagedJdKey), true);
   assert.equal(isJdKey(resumeKey), false);
+  assert.equal(isCgpaDocKey(cgpaDocKey), true);
+  assert.equal(isCgpaDocKey(stagedCgpaDocKey), true);
+  assert.equal(isCgpaDocKey(resumeKey), false);
+  assert.equal(downloadFilenameForKey(resumeKey), 'resume.pdf');
+  assert.equal(downloadFilenameForKey(jdKey), 'job-description.pdf');
+  assert.equal(downloadFilenameForKey(cgpaDocKey), 'cgpa-supporting-document.pdf');
 
   // Confirmed keys MUST be rejected as staging upload targets (prevents upload overwrite)
   assert.throws(() => assertValidStagingKey(resumeKey), (err) => err instanceof HttpError && err.status === 400);
   assert.throws(() => assertValidStagingKey(jdKey), (err) => err instanceof HttpError && err.status === 400);
+  assert.throws(() => assertValidStagingKey(cgpaDocKey), (err) => err instanceof HttpError && err.status === 400);
 
   // Staging keys MUST be rejected as confirmed download targets
   assert.throws(() => assertValidConfirmedKey(stagedResumeKey), (err) => err instanceof HttpError && err.status === 400);
   assert.throws(() => assertValidConfirmedKey(stagedJdKey), (err) => err instanceof HttpError && err.status === 400);
+  assert.throws(() => assertValidConfirmedKey(stagedCgpaDocKey), (err) => err instanceof HttpError && err.status === 400);
 
   // Cross-prefix isolation
   assert.throws(() => assertValidResumeKey(jdKey), (err) => err instanceof HttpError && err.status === 400);
+  assert.throws(() => assertValidResumeKey(cgpaDocKey), (err) => err instanceof HttpError && err.status === 400);
   assert.throws(() => assertValidJdKey(resumeKey), (err) => err instanceof HttpError && err.status === 400);
+  assert.throws(() => assertValidJdKey(cgpaDocKey), (err) => err instanceof HttpError && err.status === 400);
+  assert.throws(() => assertValidCgpaDocKey(resumeKey), (err) => err instanceof HttpError && err.status === 400);
+  assert.throws(() => assertValidCgpaDocKey(jdKey), (err) => err instanceof HttpError && err.status === 400);
 
   for (const bad of [
     '../etc/passwd',
@@ -190,7 +214,7 @@ test('[MOCKED S3] promoteStagedPdf pins ETag across Head -> Range Get -> Copy an
     (err) => err instanceof HttpError && err.status === 409
   );
 
-  // 3. Oversized file (> 5 MB) rejected with 400
+  // 3. Oversized file (> 5 MB) rejected with 413 FILE_TOO_LARGE
   const bigAdapter = createS3Adapter({
     bucket: 'test-oh-bucket',
     client: {
@@ -203,10 +227,10 @@ test('[MOCKED S3] promoteStagedPdf pins ETag across Head -> Range Get -> Copy an
   });
   await assert.rejects(
     () => bigAdapter.promoteStagedPdf(staged, target),
-    (err) => err instanceof HttpError && err.status === 400
+    (err) => err instanceof HttpError && err.status === 413 && err.code === 'FILE_TOO_LARGE'
   );
 
-  // 4. Non-PDF magic bytes rejected with 400
+  // 4. Non-PDF magic bytes rejected with 400 INVALID_PDF
   const badMagicAdapter = createS3Adapter({
     bucket: 'test-oh-bucket',
     client: {
@@ -220,7 +244,24 @@ test('[MOCKED S3] promoteStagedPdf pins ETag across Head -> Range Get -> Copy an
   });
   await assert.rejects(
     () => badMagicAdapter.promoteStagedPdf(staged, target),
-    (err) => err instanceof HttpError && err.status === 400
+    (err) => err instanceof HttpError && err.status === 400 && err.code === 'INVALID_PDF'
+  );
+
+  // 5. Unexpected S3 outage maps to 503 STORAGE_UNAVAILABLE
+  const outageAdapter = createS3Adapter({
+    bucket: 'test-oh-bucket',
+    client: {
+      send: async () => {
+        const err: any = new Error('NetworkingError');
+        err.$metadata = { httpStatusCode: 503 };
+        throw err;
+      },
+    },
+    presign: async () => 'https://s3.mock.local/unused',
+  });
+  await assert.rejects(
+    () => outageAdapter.promoteStagedPdf(staged, target),
+    (err) => err instanceof HttpError && err.status === 503 && err.code === 'STORAGE_UNAVAILABLE'
   );
 });
 

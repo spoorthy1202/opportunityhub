@@ -2,10 +2,16 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { query, queryOne, withTx } from '../db/pool';
-import { authenticate, requireRole } from '../middleware/auth';
+import { authenticate, currentUser, requireRole } from '../middleware/auth';
 import { asyncHandler, conflict, isPgUniqueViolation, parse } from '../utils/errors';
 import { paginated, parsePagination } from '../utils/pagination';
 import { ALL_STATUSES, Status } from '../services/applications';
+import {
+  approveCgpaRequest,
+  getAdminCgpaRequestById,
+  listAdminCgpaRequests,
+  rejectCgpaRequest,
+} from '../services/cgpaRequests';
 
 const router = Router();
 router.use(authenticate, requireRole('admin'));
@@ -84,7 +90,9 @@ router.get(
     }
     if (filters.search) {
       params.push(`%${filters.search}%`);
-      conditions.push(`(u.name ILIKE $${params.length} OR u.email ILIKE $${params.length})`);
+      conditions.push(
+        `(u.name ILIKE $${params.length} OR u.email ILIKE $${params.length} OR coalesce(sp.registration_number, '') ILIKE $${params.length})`
+      );
     }
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
@@ -97,7 +105,9 @@ router.get(
     const limitIdx = params.length + 1;
     const offsetIdx = params.length + 2;
     const rows = await query(
-      `SELECT u.id, u.name, u.email, sp.branch, sp.cgpa::float AS cgpa, sp.backlogs
+      `SELECT u.id, u.name, u.email, sp.branch, sp.cgpa::float AS cgpa, sp.backlogs,
+              sp.registration_number AS "registrationNumber",
+              sp.graduation_year AS "graduationYear"
          FROM users u JOIN student_profiles sp ON sp.user_id = u.id
         ${whereClause}
         ORDER BY u.name ASC, u.id ASC
@@ -160,6 +170,35 @@ router.get(
       [...params, pg.limit, pg.offset]
     );
     res.json(paginated(rows, countRow?.total ?? 0, pg));
+  })
+);
+
+// CGPA change requests queue (paginated + status/search filters + pendingCount).
+router.get(
+  '/cgpa-requests',
+  asyncHandler(async (req, res) => {
+    res.json(await listAdminCgpaRequests(req.query as Record<string, unknown>));
+  })
+);
+
+router.get(
+  '/cgpa-requests/:id',
+  asyncHandler(async (req, res) => {
+    res.json(await getAdminCgpaRequestById(req.params.id));
+  })
+);
+
+router.post(
+  '/cgpa-requests/:id/approve',
+  asyncHandler(async (req, res) => {
+    res.json(await approveCgpaRequest(currentUser(req), req.params.id, req.body));
+  })
+);
+
+router.post(
+  '/cgpa-requests/:id/reject',
+  asyncHandler(async (req, res) => {
+    res.json(await rejectCgpaRequest(currentUser(req), req.params.id, req.body));
   })
 );
 

@@ -35,6 +35,10 @@ const schema = z
     CORS_ORIGIN: z.string().default('http://localhost:3000'),
     COOKIE_SECURE: optionalBool,
     COOKIE_SAME_SITE: z.enum(['lax', 'strict', 'none']).default('lax'),
+    COOKIE_PATH: z
+      .string()
+      .regex(/^\/[a-zA-Z0-9/_-]*$/, 'COOKIE_PATH must be a valid path starting with /')
+      .default('/auth'),
     LOGIN_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(10),
     LOGIN_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(15 * 60 * 1000),
     TRUST_PROXY: z.coerce.number().int().min(0).default(0),

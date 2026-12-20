@@ -347,7 +347,15 @@ export function RecruiterApplicantsPanel({
                         </div>
                       </td>
                       <td className="mono">{app.branch}</td>
-                      <td className="num">{app.cgpa.toFixed(2)}</td>
+                      <td className="num">
+                        <div>{app.cgpa.toFixed(2)}</div>
+                        {typeof app.appliedCgpa === 'number' &&
+                          Math.round(app.appliedCgpa * 100) !== Math.round(app.cgpa * 100) && (
+                            <div className="muted" style={{ fontSize: 11.5 }}>
+                              Applied at {app.appliedCgpa.toFixed(2)}
+                            </div>
+                          )}
+                      </td>
                       <td className="num">{app.backlogs}</td>
                       <td>
                         {app.firstPreferenceTitle ? (

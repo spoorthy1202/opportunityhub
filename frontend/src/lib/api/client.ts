@@ -27,10 +27,16 @@ export class ApiError extends Error {
     public status: number,
     message: string,
     public details?: unknown,
-    public code?: string
+    public code?: string,
+    public requestId?: string
   ) {
     super(message);
   }
+}
+
+export function getApiErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof ApiError) return err.message || fallback;
+  return fallback;
 }
 
 export function buildQueryString(params: Record<string, string | number | boolean | null | undefined>): string {
@@ -120,7 +126,33 @@ export async function api<T = any>(path: string, init: RequestInit & { json?: un
   }
 
   if (res.status === 204) return undefined as T;
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(res.status, data.error ?? 'Request failed', data.details, data.code);
-  return data as T;
+  const contentType = res.headers.get('content-type') ?? '';
+  const requestId = res.headers.get('x-request-id') ?? undefined;
+  const data = contentType.includes('application/json')
+    ? await res.json().catch(() => null)
+    : null;
+  if (!res.ok) {
+    const safeMsg =
+      data && typeof data.error === 'string' && data.error.trim().length > 0
+        ? data.error
+        : res.status === 401
+          ? 'Your session has expired. Please sign in again.'
+          : res.status === 403
+            ? 'You do not have permission to perform this action.'
+            : res.status === 413
+              ? 'The uploaded file exceeds the maximum allowed size.'
+              : res.status === 429
+                ? 'Too many requests. Please wait a moment and try again.'
+                : res.status >= 500
+                  ? 'The server encountered an unexpected error. Please try again.'
+                  : 'Request failed. Please check your input and try again.';
+    throw new ApiError(
+      res.status,
+      safeMsg,
+      data?.details,
+      typeof data?.code === 'string' ? data.code : undefined,
+      typeof data?.requestId === 'string' ? data.requestId : requestId
+    );
+  }
+  return (data ?? {}) as T;
 }

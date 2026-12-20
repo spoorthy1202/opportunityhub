@@ -1,227 +1,313 @@
-# OpportunityHub — Placement & Internship Management Platform
+# OpportunityHub
 
-Full-stack campus placement & internship management system built with **Next.js (TypeScript)**, **Express (TypeScript)**, and **PostgreSQL**.
+OpportunityHub is a full-stack university campus placement and internship management system built with **Next.js (App Router)**, **React**, **TypeScript**, **Express**, and **PostgreSQL**.
 
-> **Live Demo:** _Deploy in one click with [`render.yaml`](./render.yaml) (see [Deployment](#deployment)) and add your live URL here._
+It replaces ad-hoc spreadsheets and email threads with dedicated workspaces for **students**, **recruiters**, and **placement administrators**, enforcing academic eligibility rules, role-preference constraints, immutable application snapshots, audited lifecycle transitions, and administrator-controlled CGPA verification.
 
-## System Architecture
+---
+
+## Key Capabilities
+
+### Students
+- **Opportunity discovery & eligibility evaluation:** Browse open full-time placement and internship drives with search, role-type filters, sorting, and server-side pagination. Each drive evaluates CGPA, active backlog limits, and allowed engineering branches before application submission. *(Graduation year is stored as profile metadata and is not currently an eligibility predicate.)*
+- **Multi-profile drives & ranked preferences:** Inspect drive descriptions, multiple job profiles with per-profile CTC or monthly stipend (distinguishing undisclosed compensation from explicit values), ordered selection rounds (including TBA schedules), and attached JD PDFs. Submit one application per drive with single or ranked 1st/2nd role preferences according to the drive's rules.
+- **Application tracking & withdrawal:** Track statuses (`applied`, `shortlisted`, `interview`, `selected`, `rejected`, `withdrawn`), view full chronological status history, inspect the exact resume PDF snapshot submitted with each application, and withdraw active applications before the deadline.
+- **Verified CGPA change requests:** Verified CGPA is read-only on the student profile. Students submit CGPA update requests with a reason and optional private supporting academic PDF, see a clear **"CGPA change in progress"** state while their existing verified CGPA stays active for eligibility, and can withdraw pending requests or inspect administrator review notes.
+
+### Recruiters
+- **Drive authoring & safe post-publication editing:** Publish single- or multi-profile placement and internship drives with compensation, ordered selection schedules, eligibility cutoffs, preference modes (`none`, `single`, `ranked_two`), and JD PDFs. Once applications exist, edits cannot delete referenced profiles, replace a single-profile drive's profile, or alter the preference mode or opportunity type.
+- **Company-isolated applicant management:** Review applicants only for the recruiter's own company, filter by branch/status/search, sort deterministically by application time or verified CGPA, inspect submitted resume snapshots and ranked role preferences, and move candidates along valid lifecycle transitions.
+- **Strict privacy boundary:** Recruiters see only verified student CGPAs (plus historical `appliedCgpa` when a student's verified CGPA changed after applying) and have zero API or UI access to pending CGPA requests, reasons, admin notes, or private academic documents.
+
+### Placement Administrators
+- **Campus-wide analytics & audit trail:** Monitor total students, distinct placed students, branch-wise placement rates, per-drive funnels, and administrative override history computed from live relational data.
+- **CGPA approval queue:** Review pending, approved, rejected, and withdrawn CGPA requests with search (name, email, registration number), status filters, private supporting PDF inspection, optional approval notes, and mandatory rejection reasons. Approval atomically updates `student_profiles.cgpa` and resolves the request in one transaction.
+- **Operational overrides & recruiter provisioning:** Extend deadlines, open/close drives, provision company recruiter accounts, apply on behalf of students with mandatory audit notes, and force status overrides with audited reasons.
+
+---
+
+## Application Preview
+
+*Screenshots captured from the local `opportunityhub_demo` synthetic dataset (250 fictional students, 20 companies, 28 recruiters, 40 drives, 62 job profiles, 619 applications, and 37 CGPA change requests). Additional views are stored in [`docs/screenshots/`](docs/screenshots/).*
+
+### Placement Cell Overview & Branch Analytics
+![Placement Cell Administration overview showing 250 students across 8 branches, 20 companies, and 40 drives](docs/screenshots/08-admin-overview.png)
+
+### Multi-Profile Placement Drive Details
+![Multi-profile placement drive modal showing job profiles with CTC, ordered selection rounds, and JD PDF](docs/screenshots/03-student-drive-details.png)
+
+### Student Verified CGPA & Pending Change Request
+![Student profile showing read-only Verified CGPA and a pending CGPA change request in progress](docs/screenshots/05-student-cgpa-pending.png)
+
+### Administrator CGPA Approval Queue
+![Admin CGPA Change Requests queue with pending count, supporting PDF inspection, and approve/reject actions](docs/screenshots/09-admin-cgpa-requests.png)
+
+### Recruiter Applicant Pipeline & Ranked Preferences
+![Recruiter applicants table showing verified CGPA, ranked 1st and 2nd role preferences, and submitted resume snapshots](docs/screenshots/07-recruiter-applicants.png)
+
+---
+
+## Technology Stack
+
+| Layer | Technologies |
+| --- | --- |
+| **Frontend** | Next.js 14 (App Router, standalone output), React 18, TypeScript, CSS design tokens (`Newsreader`, `IBM Plex Sans`, `IBM Plex Mono`) |
+| **Backend** | Node.js 24 LTS (`.nvmrc`), Express 4, TypeScript, Zod validation, `bcryptjs`, `jsonwebtoken`, `helmet`, `express-rate-limit` |
+| **Database** | PostgreSQL 16 (`pg` connection pool, SQL migrations in `backend/src/db/schema.sql`, explicit row locking & check/partial unique constraints) |
+| **Document Storage** | Pluggable storage adapter (`local` HMAC-signed disk storage for local dev/CI; `@aws-sdk/client-s3` + presigned URLs for private S3-compatible buckets) |
+| **Testing & CI** | Node test runner + Supertest (backend unit & PostgreSQL integration), Vitest + React Testing Library (frontend unit), Playwright (browser E2E), GitHub Actions |
+
+---
+
+## Architecture & Data Model
+
+### System Architecture
 
 ```mermaid
 flowchart LR
-  Browser["Browser (Next.js App Router)"]
-  subgraph Frontend["Frontend (:3000)"]
-    UI["Role Dashboards (Student / Recruiter / Admin)"]
-    ApiClient["API Client (in-memory access token + credentials: include)"]
-  end
-  subgraph Backend["Express API (:4000)"]
-    MW["Helmet · Morgan · CORS · Cookie Parser · Rate Limiter"]
-    Auth["JWT Auth + httpOnly Refresh Rotation + RBAC"]
-    Domain["Eligibility Engine · Lifecycle State Machine · Pagination"]
-    Storage["HMAC Signed-URL Storage (Local / S3-compatible contract)"]
-  end
-  DB[("PostgreSQL 16")]
-  Disk[("Resume PDF Storage")]
+  Browser["Browser (Student / Recruiter / Admin)"]
+  Vercel["Next.js Frontend (Vercel)\nApp Router + /api/* Same-Origin Rewrite"]
+  API["Express API (Render)\nJWT + Refresh Rotation + CSRF + Zod"]
+  PG[("PostgreSQL 16\nRow-Locked Transactions & Audit Trail")]
+  S3[("Private Object Storage (S3 / R2)\nWrite-Once Staging -> Immutable PDFs")]
 
-  Browser --> UI --> ApiClient
-  ApiClient -- "Bearer Access Token + httpOnly Refresh Cookie" --> MW
-  MW --> Auth --> Domain --> DB
-  ApiClient -- "PUT/GET Signed PDF URL" --> Storage --> Disk
+  Browser -- "HTTPS (Same-Origin /api/* + httpOnly Cookie)" --> Vercel
+  Vercel -- "Server-to-Server Proxy" --> API
+  API -- "Parameterized SQL / withTx()" --> PG
+  API -- "Presigned PUT / ETag-Pinned Copy / Signed GET" --> S3
+  Browser -. "Direct Presigned PDF Upload & Download" .-> S3
 ```
 
-## Entity-Relationship Diagram
+### Database Schema (ER Diagram)
 
 ```mermaid
 erDiagram
-  COMPANIES ||--o{ USERS : employs
-  COMPANIES ||--o{ JOBS : posts
-  USERS ||--o| STUDENT_PROFILES : has
-  USERS ||--o{ REFRESH_TOKENS : owns
-  USERS ||--o{ JOBS : creates
-  USERS ||--o{ APPLICATIONS : submits
-  JOBS ||--o{ APPLICATIONS : receives
-  APPLICATIONS ||--o{ APPLICATION_EVENTS : logs
-  USERS ||--o{ APPLICATION_EVENTS : triggers
+  companies ||--o{ users : employs
+  companies ||--o{ jobs : posts
+  users ||--o| student_profiles : has
+  users ||--o{ refresh_tokens : holds
+  users ||--o{ jobs : creates
+  jobs ||--o{ job_profiles : offers
+  jobs ||--o{ job_rounds : schedules
+  jobs ||--o{ applications : receives
+  users ||--o{ applications : submits
+  applications ||--o{ application_events : logs
+  users ||--o{ cgpa_change_requests : requests
+  users ||--o{ cgpa_change_requests : reviews
 
-  COMPANIES {
+  companies {
     uuid id PK
     text name UK
-    timestamptz created_at
   }
-  USERS {
+  users {
     uuid id PK
     text email UK
-    text password_hash
-    text name
-    user_role role
+    text role
     uuid company_id FK
-    timestamptz created_at
   }
-  STUDENT_PROFILES {
-    uuid user_id PK,FK
+  student_profiles {
+    uuid user_id PK
+    text registration_number UK
     text branch
+    int graduation_year
     numeric cgpa
-    integer backlogs
+    int backlogs
     text resume_key
-    timestamptz updated_at
   }
-  JOBS {
+  jobs {
     uuid id PK
     uuid company_id FK
-    uuid created_by FK
     text title
-    text description
-    job_type type
+    text type
     numeric min_cgpa
-    integer max_backlogs
+    int max_backlogs
     text[] allowed_branches
     timestamptz deadline
     boolean is_open
-    timestamptz created_at
+    text preference_mode
+    text jd_key
   }
-  APPLICATIONS {
+  job_profiles {
+    uuid id PK
+    uuid job_id FK
+    text title
+    text compensation
+    int sort_order
+  }
+  job_rounds {
+    uuid id PK
+    uuid job_id FK
+    text name
+    timestamptz scheduled_at
+    int sort_order
+  }
+  applications {
     uuid id PK
     uuid job_id FK
     uuid student_id FK
-    application_status status
+    text status
     text resume_key
-    timestamptz created_at
-    timestamptz updated_at
+    numeric cgpa_snapshot
+    uuid first_preference_profile_id FK
+    uuid second_preference_profile_id FK
+    text first_preference_title_snapshot
+    text second_preference_title_snapshot
   }
-  APPLICATION_EVENTS {
+  application_events {
     uuid id PK
     uuid application_id FK
-    application_status from_status
-    application_status to_status
+    text from_status
+    text to_status
     uuid actor_id FK
     boolean is_override
     text note
-    timestamptz created_at
   }
-  REFRESH_TOKENS {
+  cgpa_change_requests {
     uuid id PK
-    uuid user_id FK
-    text token_hash UK
-    timestamptz expires_at
-    boolean revoked
-    timestamptz created_at
+    uuid student_id FK
+    numeric previous_cgpa
+    numeric requested_cgpa
+    text reason
+    text document_key
+    text status
+    uuid reviewed_by FK
+    text review_note
   }
 ```
 
-## Application Lifecycle
+### CGPA Change Approval Workflow
 
 ```mermaid
-stateDiagram-v2
-  [*] --> applied : Student applies (or Admin override)
-  applied --> shortlisted : Recruiter / Admin
-  shortlisted --> interview : Recruiter / Admin
-  interview --> selected : Recruiter / Admin
+sequenceDiagram
+  actor Student
+  participant API as Express API
+  participant DB as PostgreSQL
+  actor Admin as Placement Admin
 
-  applied --> rejected : Recruiter / Admin
-  shortlisted --> rejected : Recruiter / Admin
-  interview --> rejected : Recruiter / Admin
+  Student->>API: POST /cgpa-requests (requestedCgpa, reason, optional documentKey)
+  API->>DB: Lock student_profiles FOR UPDATE + verify no pending request
+  DB-->>API: Insert cgpa_change_requests (status='pending', previous_cgpa=verified)
+  API-->>Student: 201 Created (Verified CGPA unchanged; "CGPA change in progress")
 
-  applied --> withdrawn : Student (before deadline)
-  shortlisted --> withdrawn : Student (before deadline)
-  interview --> withdrawn : Student (before deadline)
+  Note over Student,DB: While pending, eligibility & recruiter views strictly use student_profiles.cgpa
 
-  selected --> [*]
-  rejected --> [*]
-  withdrawn --> [*]
+  Admin->>API: POST /admin/cgpa-requests/:id/approve (optional note)
+  API->>DB: BEGIN TX -> Lock student_profiles & request FOR UPDATE
+  API->>DB: Check status='pending' & previous_cgpa == current verified CGPA
+  API->>DB: UPDATE student_profiles SET cgpa = requested_cgpa
+  API->>DB: UPDATE cgpa_change_requests SET status = 'approved', reviewed_by, reviewed_at
+  DB-->>API: COMMIT (atomic)
+  API-->>Admin: 200 OK (Eligibility immediately reflects updated verified CGPA; past applications preserve cgpa_snapshot)
 ```
 
-Admins can force any transition (including out of terminal states) with `override: true` and a mandatory reason note; every change is recorded in `application_events`.
+---
 
-## Quick Start with Docker Compose
+## Security, Concurrency & Error Handling
 
-Run PostgreSQL, the migrated & seeded API, and the Next.js frontend with one command:
+- **Authentication & session hygiene:** Short-lived JWT access tokens are kept in browser memory (never `localStorage`). Refresh tokens are stored in `httpOnly` cookies (`SameSite=Lax` with configurable `COOKIE_PATH=/api/auth` for the Vercel same-origin proxy), hashed with SHA-256 in PostgreSQL, and rotated atomically under `FOR UPDATE`. Refresh-token reuse revokes the entire token family in a committed write before returning `401`.
+- **CSRF & RBAC:** Cookie-authenticated endpoints (`/auth/refresh`, `/auth/logout`) validate parsed `Origin`/`Referer` headers strictly against `CORS_ORIGIN` (with a custom header fallback when neither is present in production). Resource ownership is verified server-side on every route.
+- **Private PDF upload pipeline:** Resumes, JD PDFs, and CGPA supporting documents use isolated prefixes (`staging/{resumes,jds,cgpa-docs}/*` -> `{resumes,jds,cgpa-docs}/*`). Uploads are write-once (`wx` locally; `If-None-Match: *` on S3), validated for `%PDF` magic bytes and 5 MB max size, and promoted via ETag-pinned copy (`CopySourceIfMatch`) to prevent overwrite races. Download URLs are short-lived and served with `Cache-Control: private, no-store`.
+- **Transactional concurrency & locking:** Multi-step workflows coordinate through an acyclic row-locking order (`jobs` -> `student_profiles` -> `cgpa_change_requests`) to prevent deadlocks across concurrent applies, drive edits, resume confirmations, and CGPA approvals/withdrawals.
+- **Standardized error responses & structured logging:** Every error returns `{ error, code, details?, requestId }` with semantic HTTP codes (`400`, `401`, `403`, `404`, `409`, `413`, `415`, `429`, `500`, `503`), PostgreSQL SQLSTATE translation, `X-Request-Id` correlation, and strict secret/PII redaction. See [`docs/error-handling.md`](docs/error-handling.md).
+- **Documented design limitation:** Student self-registration (`POST /auth/register`) accepts initial academic values without university ERP integration; post-registration CGPA modifications require administrator approval through `/cgpa-requests`.
+
+---
+
+## API Overview
+
+| Group | Endpoints |
+| --- | --- |
+| **Health** | `GET /health`, `GET /health/ready` |
+| **Auth** | `POST /auth/register`, `POST /auth/login`, `POST /auth/refresh`, `POST /auth/logout`, `GET /auth/me` |
+| **Student Profile** | `GET /students/me`, `PUT /students/me` *(branch & backlogs only; direct `cgpa` rejected with `400 CGPA_DIRECT_UPDATE_FORBIDDEN`)* |
+| **CGPA Requests** | `POST /cgpa-requests`, `GET /cgpa-requests/mine`, `POST /cgpa-requests/:id/withdraw` |
+| **Drives & Applicants** | `GET /jobs`, `POST /jobs`, `PATCH /jobs/:id`, `GET /jobs/:id/eligibility`, `POST /jobs/:id/apply`, `GET /jobs/:id/applications` |
+| **Applications** | `GET /applications/mine`, `PATCH /applications/:id/status`, `GET /applications/:id/history`, `POST /applications/override` |
+| **Analytics** | `GET /analytics/recruiter`, `GET /analytics/admin` |
+| **Admin** | `POST /admin/recruiters`, `GET /admin/students`, `GET /admin/applications`, `GET /admin/cgpa-requests`, `GET /admin/cgpa-requests/:id`, `POST /admin/cgpa-requests/:id/approve`, `POST /admin/cgpa-requests/:id/reject` |
+| **Uploads** | `POST /uploads/resume/sign`, `POST /uploads/resume/confirm`, `GET /uploads/resume/:studentId/url`, `POST /uploads/jd/sign`, `GET /uploads/jd/:jobId/url`, `POST /uploads/cgpa-doc/sign`, `GET /uploads/cgpa-doc/:requestId/url` |
+
+---
+
+## Local Development Setup
+
+### Prerequisites
+- **Node.js 24 LTS** (see [`.nvmrc`](.nvmrc))
+- **PostgreSQL 16+** (or Docker Desktop for Compose)
+
+### Option 1: Local Node + PostgreSQL
+
+```bash
+# 1. Configure environment files
+cp backend/.env.example backend/.env
+cp frontend/.env.local.example frontend/.env.local
+
+# 2. Install dependencies
+npm --prefix backend install
+npm --prefix frontend install
+
+# 3. Create database, apply schema, and seed lightweight local data
+createdb -U postgres opportunityhub
+npm --prefix backend run db:migrate
+npm --prefix backend run db:seed
+
+# 4. Run backend (port 4000) and frontend (port 3000) in two terminals
+npm --prefix backend run dev
+npm --prefix frontend run dev
+```
+
+### Option 2: Rich University Demo Dataset (Isolated `opportunityhub_demo` DB)
+
+To explore the platform populated with 250 synthetic students, 20 fictional companies, 28 recruiters, 40 drives, 62 job profiles, 619 applications, 37 CGPA change requests, and 279 generated PDFs without touching your primary `opportunityhub` database:
+
+```bash
+createdb -U postgres opportunityhub_demo
+cd backend
+DATABASE_URL="postgres://postgres:<password>@localhost:5432/opportunityhub_demo" UPLOAD_DIR=./uploads-demo npm run db:migrate
+DATABASE_URL="postgres://postgres:<password>@localhost:5432/opportunityhub_demo" UPLOAD_DIR=./uploads-demo npm run db:seed-demo
+DATABASE_URL="postgres://postgres:<password>@localhost:5432/opportunityhub_demo" UPLOAD_DIR=./uploads-demo npm run db:verify-demo
+```
+
+Designated demo accounts (default password `Password@123`, configurable via `DEMO_SEED_PASSWORD`):
+- **Placement Admin:** `placement.admin@campus-demo.edu`
+- **Recruiters (same company isolation demo):** `ananya.menon@kaveri-demo.example`, `rohan.desai@kaveri-demo.example` (Kaveri Cloud Systems); `vikram.kulkarni@aranya-demo.example` (Aranya Semiconductor)
+- **Students:** `aarav.sharma@campus-demo.edu` (active, 8.92 CGPA), `meera.nair@campus-demo.edu` (pending CGPA request 7.82 -> 8.34), `karthik.reddy@campus-demo.edu` (approved CGPA 7.65 -> 8.22), `divya.krishnan@campus-demo.edu` (rejected CGPA request), `rohit.patel@campus-demo.edu` (limited eligibility)
+
+### Option 3: Docker Compose
 
 ```bash
 docker compose up --build
 ```
 
-- Frontend: http://localhost:3000
-- API health check: http://localhost:4000/health
-- Demo accounts (password: `Password@123`):
-  - `admin@oh.dev`
-  - `recruiter@oh.dev` (Acme Technologies)
-  - `asha@oh.dev` (CSE, 8.7 CGPA, 0 backlogs — eligible)
-  - `ben@oh.dev` (ECE, 7.1 CGPA, 1 backlog)
-  - `chitra@oh.dev` (CSE, 6.4 CGPA, 0 backlogs — not eligible)
+---
 
-## Local Development (Without Docker)
+## Testing & Verification
 
-1. Create a PostgreSQL database:
-   ```bash
-   createdb opportunityhub
-   ```
-2. Start the backend:
-   ```bash
-   cd backend
-   cp .env.example .env        # edit DATABASE_URL and secrets
-   npm install
-   npm run db:migrate
-   npm run db:seed             # demo accounts, password: Password@123
-   npm run dev                 # http://localhost:4000
-   ```
-3. Start the frontend:
-   ```bash
-   cd frontend
-   cp .env.local.example .env.local
-   npm install
-   npm run dev                 # http://localhost:3000
-   ```
+```bash
+# Backend typecheck, unit tests (33), and PostgreSQL integration tests (26)
+npm --prefix backend run typecheck
+npm --prefix backend run test:unit
+DATABASE_URL="postgres://postgres:postgres@localhost:5432/opportunityhub_test" npm --prefix backend run test:integration
 
-## Production Hardening & Security
+# Frontend typecheck, Vitest component tests (56), production build, and Playwright E2E (18)
+npm --prefix frontend run typecheck
+npm --prefix frontend run test
+npm --prefix frontend run build
+npm --prefix frontend run test:e2e
+```
 
-- **XSS-resistant token architecture**: Refresh tokens are stored exclusively in an `httpOnly` cookie (`oh_refresh`, `Path=/auth`, configurable `Secure` + `SameSite`) and hashed with SHA-256 in PostgreSQL. Access tokens live strictly in browser memory (never in `localStorage`). Refresh token reuse revokes all active sessions for the user.
-- **Brute-force protection**: `/auth/login` and `/auth/register` are guarded by `express-rate-limit` (default 10 requests / 15 minutes per IP, configurable via `LOGIN_RATE_LIMIT_MAX` and `LOGIN_RATE_LIMIT_WINDOW_MS`).
-- **HTTP security headers & logging**: `helmet` sets security headers (`X-Content-Type-Options`, `X-Frame-Options`, `CSP`, hides `X-Powered-By`) and `morgan` provides structured request logging (`combined` in production, `dev` locally, disabled during tests).
-- **Concurrency-safe application inserts**: Concurrent `POST /jobs/:id/apply` and admin override requests catch PostgreSQL unique-violation (`23505`) errors and return a clean `409 Conflict` instead of a `500`.
-- **Consistent pagination**: All list endpoints (`GET /jobs`, `GET /applications/mine`, `GET /jobs/:id/applications`, `GET /admin/students`, `GET /admin/applications`) support `?page=1&limit=20` (max `limit=100`) and return `{ data, pagination: { page, limit, total, totalPages } }`.
-- **SQL / TypeScript eligibility parity**: `ELIGIBILITY_SQL_PREDICATE` in `routes/analytics.ts` is cross-checked against `evaluateEligibility()` in integration tests across CGPA boundaries, backlog boundaries, branch whitespace/casing, and open-to-all jobs.
+**Verification scope:**
+- **GitHub Actions CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs all backend unit & integration tests against **PostgreSQL 16**, frontend Vitest tests, Next.js standalone production build, and the Playwright E2E suite on every push and pull request.
+- **S3 storage adapter** conditional uploads (`If-None-Match: *`) and ETag-pinned promotion (`CopySourceIfMatch`) are verified with mocked AWS SDK unit tests; live cloud bucket smoke testing happens upon cloud provisioning.
 
-## Known Design Limitations
-
-- **Self-reported academic credentials**: `POST /auth/register` and `PUT /students/me` accept client-supplied `cgpa`, `backlogs`, and `branch` values without external verification. In a real campus deployment, academic records should be synced read-only from the university registrar/ERP system or locked behind a placement-admin verification workflow before students can apply.
-- **Local disk resume storage**: `services/storage.ts` uses HMAC-signed local URLs with the exact same 3-step presigned contract as S3/GCS (`sign -> direct PUT -> confirm`, and short-lived signed `GET`). In production across multiple containers, swap `createSignedUrl` for `@aws-sdk/s3-request-presigner`.
-
-## Testing & CI
-
-- **Backend unit tests** (eligibility, lifecycle state machine, pagination, auth/RBAC middleware, signed-URL storage):
-  ```bash
-  cd backend && npm run test:unit
-  ```
-- **Backend integration tests** (`supertest` against PostgreSQL — Helmet headers, httpOnly cookie rotation & theft detection, login rate limiting, cross-company RBAC, apply rules, concurrent apply 409 race test, lifecycle & admin overrides, pagination, and SQL vs TS eligibility parity):
-  ```bash
-  cd backend && npm run test:integration
-  ```
-- **Frontend component & API client tests** (Vitest + React Testing Library):
-  ```bash
-  cd frontend && npm test
-  ```
-- **GitHub Actions CI** ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) runs typecheck, builds, unit tests, PostgreSQL-backed integration tests, and frontend component tests on every push and pull request.
+---
 
 ## Deployment
 
-### One-Click Render Blueprint
+See [`deploy/README.md`](deploy/README.md) for the complete **Vercel + Render + Managed PostgreSQL 16 + S3-compatible storage** deployment guide, same-origin `/api/*` proxy configuration, environment variables, production admin bootstrapping (`bootstrapAdmin.js`), and optional hosted demo sandbox safeguards. Optional AWS EC2/RDS/S3 templates live under [`deploy/aws/`](deploy/aws/DEPLOYMENT_AWS.md).
 
-This repository includes [`render.yaml`](./render.yaml) defining a managed PostgreSQL database, the Express API service, and the Next.js frontend service:
+---
 
-1. Push this repository to GitHub.
-2. In [Render](https://render.com), choose **New → Blueprint** and connect the repository.
-3. Fill in the two cross-service URLs when prompted:
-   - `CORS_ORIGIN` on `opportunityhub-api`: your deployed frontend URL (e.g. `https://opportunityhub-web.onrender.com`)
-   - `PUBLIC_API_URL` on `opportunityhub-api` and `NEXT_PUBLIC_API_URL` on `opportunityhub-web`: your deployed API URL (e.g. `https://opportunityhub-api.onrender.com`)
-4. Render automatically provisions PostgreSQL, runs migrations + seed, sets `COOKIE_SECURE=true`, `COOKIE_SAME_SITE=none`, `TRUST_PROXY=1`, and generates strong JWT/upload signing secrets.
+## License
 
-## Code Map
-
-| Feature | Files |
-|---|---|
-| Role-based dashboards & pagination UI | `frontend/src/app/{student,recruiter,admin}/page.tsx`, `components/RoleGuard.tsx`, `components/Pagination.tsx` |
-| Eligibility engine & SQL parity | `backend/src/services/eligibility.ts`, `backend/src/routes/analytics.ts` |
-| Application lifecycle, concurrency & overrides | `backend/src/services/applications.ts`, `backend/src/routes/applications.ts` |
-| JWT, httpOnly refresh rotation, rate limiting, RBAC | `backend/src/utils/jwt.ts`, `middleware/auth.ts`, `middleware/rateLimit.ts`, `routes/auth.ts` |
-| Resume upload via signed URL | `backend/src/services/storage.ts`, `routes/uploads.ts`, `frontend/src/lib/api.ts` |
-| Integration & unit test suites | `backend/src/tests/integration.test.ts`, `backend/src/**/*.test.ts`, `frontend/src/**/*.test.ts*` |
-| Containers & CI/CD | `docker-compose.yml`, `backend/Dockerfile`, `frontend/Dockerfile`, `render.yaml`, `.github/workflows/ci.yml` |
+Licensed under the [MIT License](LICENSE).

@@ -49,16 +49,19 @@ test.describe('Phase 4B: Student Workspace workflows', () => {
     await page.getByRole('button', { name: 'Sign in' }).click();
     await expect(page).toHaveURL(/\/student$/);
 
-    // Profile tab: validate out-of-range CGPA, then save valid update
+    // Profile tab: Verified CGPA is read-only; validate empty branch, then save valid backlogs update
     await page.getByRole('tab', { name: /Profile & Resume/ }).click();
-    await page.getByLabel('CGPA').fill('10.5');
-    await page.getByRole('button', { name: 'Save profile' }).click();
-    await expect(page.getByText(/between 0.00 and 10.00/i)).toBeVisible();
+    await expect(page.getByTestId('verified-cgpa-value')).toHaveText('8.70');
+    await expect(page.locator('input[name="cgpa"]')).toHaveCount(0);
 
-    await page.getByLabel('CGPA').fill('8.85');
+    await page.getByLabel('Branch').fill('   ');
+    await page.getByRole('button', { name: 'Save profile' }).click();
+    await expect(page.getByText('Enter your academic branch.')).toBeVisible();
+
+    await page.getByLabel('Branch').fill('CSE');
     await page.getByRole('button', { name: 'Save profile' }).click();
     await expect(page.getByText('Academic profile updated.')).toBeVisible();
-    await expect(page.locator('.metrics-strip').getByText('8.85')).toBeVisible();
+    await expect(page.locator('.metrics-strip').getByText('8.70')).toBeVisible();
 
     // Upload Resume V1
     const fileInput = page.getByLabel('Upload resume PDF');

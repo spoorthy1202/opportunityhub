@@ -114,30 +114,29 @@ a:hover {
 .brand {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   text-decoration: none;
   color: var(--ink-primary);
 }
 
-.brand-mark {
-  width: 26px;
-  height: 26px;
-  background-color: var(--accent);
-  color: var(--accent-ink);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 500;
-  letter-spacing: 0.04em;
+.brand-emblem {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: var(--radius-xs);
+  flex-shrink: 0;
 }
 
 .brand-name {
-  font-size: 15px;
+  font-family: var(--font-display);
+  font-size: 19px;
   font-weight: 600;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.02em;
+  color: #1b3526;
+  line-height: 1;
+}
+
+.brand-name-hub {
+  color: #526a52;
 }
 
 .nav-meta {

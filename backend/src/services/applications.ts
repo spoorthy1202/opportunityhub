@@ -145,16 +145,17 @@ export async function applyToJob(student: AuthUser, jobId: string, prefs: RolePr
     try {
       ({ rows } = await db.query(
         `INSERT INTO applications (
-           job_id, student_id, resume_key,
+           job_id, student_id, resume_key, cgpa_snapshot,
            first_preference_profile_id, second_preference_profile_id,
            first_preference_title_snapshot, second_preference_title_snapshot
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          RETURNING *`,
         [
           jobId,
           student.id,
           profile.resume_key,
+          profile.cgpa,
           resolvedPrefs.firstId,
           resolvedPrefs.secondId,
           resolvedPrefs.firstTitle,
@@ -196,8 +197,8 @@ export async function adminApplyOnBehalf(
       [jobId]
     );
     if (!jr[0]) throw notFound('Job not found');
-    const { rows: sr } = await db.query(
-      `SELECT user_id, resume_key FROM student_profiles WHERE user_id = $1 FOR SHARE`,
+    const { rows: sr } = await db.query<{ user_id: string; resume_key: string | null; cgpa: number }>(
+      `SELECT user_id, resume_key, cgpa::float AS cgpa FROM student_profiles WHERE user_id = $1 FOR SHARE`,
       [studentId]
     );
     if (!sr[0]) throw notFound('Student profile not found');
@@ -219,16 +220,17 @@ export async function adminApplyOnBehalf(
     try {
       ({ rows } = await db.query(
         `INSERT INTO applications (
-           job_id, student_id, resume_key,
+           job_id, student_id, resume_key, cgpa_snapshot,
            first_preference_profile_id, second_preference_profile_id,
            first_preference_title_snapshot, second_preference_title_snapshot
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          RETURNING *`,
         [
           jobId,
           studentId,
           sr[0].resume_key,
+          sr[0].cgpa,
           resolvedPrefs.firstId,
           resolvedPrefs.secondId,
           resolvedPrefs.firstTitle,

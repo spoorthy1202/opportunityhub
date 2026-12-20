@@ -17,6 +17,10 @@ DO $$ BEGIN
   CREATE TYPE role_preference_mode AS ENUM ('none', 'single', 'ranked_two');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
+DO $$ BEGIN
+  CREATE TYPE cgpa_request_status AS ENUM ('pending', 'approved', 'rejected', 'withdrawn');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
 CREATE TABLE IF NOT EXISTS companies (
   id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   name       text NOT NULL UNIQUE,
@@ -226,7 +230,71 @@ DO $$ BEGIN
   END IF;
 END $$;
 
+-- Phase A (CGPA approval workflow & academic metadata — non-destructive, idempotent)
+ALTER TABLE student_profiles
+  ADD COLUMN IF NOT EXISTS registration_number text;
+ALTER TABLE student_profiles
+  ADD COLUMN IF NOT EXISTS graduation_year integer;
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conname = 'chk_student_profiles_grad_year' AND conrelid = 'student_profiles'::regclass
+  ) THEN
+    ALTER TABLE student_profiles
+      ADD CONSTRAINT chk_student_profiles_grad_year
+      CHECK (graduation_year IS NULL OR (graduation_year >= 2000 AND graduation_year <= 2100));
+  END IF;
+END $$;
+
+ALTER TABLE applications
+  ADD COLUMN IF NOT EXISTS cgpa_snapshot numeric(4,2);
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conname = 'chk_apps_cgpa_snapshot' AND conrelid = 'applications'::regclass
+  ) THEN
+    ALTER TABLE applications
+      ADD CONSTRAINT chk_apps_cgpa_snapshot
+      CHECK (cgpa_snapshot IS NULL OR (cgpa_snapshot >= 0 AND cgpa_snapshot <= 10));
+  END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS cgpa_change_requests (
+  id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  student_id     uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  previous_cgpa  numeric(4,2) NOT NULL CHECK (previous_cgpa >= 0 AND previous_cgpa <= 10),
+  requested_cgpa numeric(4,2) NOT NULL CHECK (requested_cgpa >= 0 AND requested_cgpa <= 10),
+  reason         text NOT NULL CHECK (length(btrim(reason)) >= 5),
+  document_key   text,
+  status         cgpa_request_status NOT NULL DEFAULT 'pending',
+  reviewed_by    uuid REFERENCES users(id),
+  review_note    text,
+  created_at     timestamptz NOT NULL DEFAULT now(),
+  reviewed_at    timestamptz,
+  updated_at     timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT chk_cgpa_req_changed CHECK (requested_cgpa <> previous_cgpa),
+  CONSTRAINT chk_cgpa_req_reject_note CHECK (
+    status <> 'rejected' OR length(btrim(coalesce(review_note, ''))) >= 3
+  ),
+  CONSTRAINT chk_cgpa_req_review_meta CHECK (
+    (status IN ('pending', 'withdrawn') AND reviewed_by IS NULL AND reviewed_at IS NULL)
+    OR (status IN ('approved', 'rejected') AND reviewed_by IS NOT NULL AND reviewed_at IS NOT NULL)
+  )
+);
+
 -- Indexes
+CREATE UNIQUE INDEX IF NOT EXISTS uq_student_profiles_reg_no
+  ON student_profiles (lower(btrim(registration_number)))
+  WHERE registration_number IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_cgpa_req_one_pending_per_student
+  ON cgpa_change_requests (student_id)
+  WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_cgpa_req_student_created
+  ON cgpa_change_requests (student_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_cgpa_req_status_created
+  ON cgpa_change_requests (status, created_at ASC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_jobs_company        ON jobs(company_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_open_deadline  ON jobs(is_open, deadline);
 CREATE INDEX IF NOT EXISTS idx_job_profiles_job    ON job_profiles(job_id, sort_order, id);

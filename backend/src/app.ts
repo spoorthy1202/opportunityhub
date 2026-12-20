@@ -2,17 +2,18 @@ import express from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
-import morgan from 'morgan';
 import { env } from './config/env';
 import { pool } from './db/pool';
 import { CSRF_HEADER_NAME, CsrfOptions } from './middleware/csrf';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
+import { requestContextMiddleware } from './middleware/requestContext';
 import { AuthRateLimitOptions } from './middleware/rateLimit';
 import { createAuthRouter } from './routes/auth';
 import studentRoutes from './routes/students';
 import jobRoutes from './routes/jobs';
 import applicationRoutes from './routes/applications';
 import analyticsRoutes from './routes/analytics';
+import cgpaRequestRoutes from './routes/cgpaRequests';
 import { createUploadRouter } from './routes/uploads';
 import adminRoutes from './routes/admin';
 
@@ -20,6 +21,7 @@ export interface AppOptions {
   authRateLimit?: AuthRateLimitOptions;
   uploadSignRateLimit?: AuthRateLimitOptions;
   csrf?: CsrfOptions;
+  cookiePath?: string;
 }
 
 export function createApp(opts: AppOptions = {}) {
@@ -29,6 +31,8 @@ export function createApp(opts: AppOptions = {}) {
     app.set('trust proxy', env.TRUST_PROXY);
   }
 
+  app.use(requestContextMiddleware);
+
   app.use(
     helmet({
       // Allow the frontend origin to load inline PDFs via signed download URLs.
@@ -36,15 +40,12 @@ export function createApp(opts: AppOptions = {}) {
     })
   );
 
-  if (env.NODE_ENV !== 'test') {
-    app.use(morgan(env.NODE_ENV === 'production' ? 'combined' : 'dev'));
-  }
-
   app.use(
     cors({
       origin: env.CORS_ORIGIN,
       credentials: true,
-      allowedHeaders: ['Content-Type', 'Authorization', CSRF_HEADER_NAME],
+      allowedHeaders: ['Content-Type', 'Authorization', CSRF_HEADER_NAME, 'X-Request-Id'],
+      exposedHeaders: ['X-Request-Id'],
     })
   );
   app.use(cookieParser());
@@ -63,11 +64,15 @@ export function createApp(opts: AppOptions = {}) {
       res.status(503).json({ ok: false, db: 'down', storage: env.STORAGE_PROVIDER });
     }
   });
-  app.use('/auth', createAuthRouter({ rateLimit: opts.authRateLimit, csrf: opts.csrf }));
+  app.use(
+    '/auth',
+    createAuthRouter({ rateLimit: opts.authRateLimit, csrf: opts.csrf, cookiePath: opts.cookiePath })
+  );
   app.use('/students', studentRoutes);
   app.use('/jobs', jobRoutes);
   app.use('/applications', applicationRoutes);
   app.use('/analytics', analyticsRoutes);
+  app.use('/cgpa-requests', cgpaRequestRoutes);
   app.use('/admin', adminRoutes);
 
   app.use(notFoundHandler);

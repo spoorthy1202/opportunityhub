@@ -1,6 +1,7 @@
 'use client';
 
 import Link from 'next/link';
+import { BrandLogo } from '@/components/BrandLogo';
 import { useAuth } from '@/components/AuthProvider';
 import Footer from '@/components/Footer';
 import { SkeletonLine, StatusBadge } from '@/components/ui';
@@ -63,8 +64,7 @@ export default function Home() {
       <header className="nav">
         <div className="nav-inner">
           <Link href="/" className="brand">
-            <span className="brand-mark">OH</span>
-            <span className="brand-name">OpportunityHub</span>
+            <BrandLogo />
           </Link>
 
           <nav className="nav-links" aria-label="Primary">

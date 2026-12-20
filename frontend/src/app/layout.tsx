@@ -6,6 +6,9 @@ import { AuthProvider } from '@/components/AuthProvider';
 export const metadata: Metadata = {
   title: 'OpportunityHub | Campus Placement & Internship System',
   description: 'Placement and internship operations portal for students, recruiters, and placement cells.',
+  icons: {
+    icon: '/logo-mark.svg',
+  },
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {

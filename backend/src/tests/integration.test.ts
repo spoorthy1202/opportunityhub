@@ -37,7 +37,7 @@ const pastIso = (days = 2) => new Date(Date.now() - days * 86400_000).toISOStrin
 
 async function resetDb() {
   await pool.query(
-    `TRUNCATE application_events, applications, jobs, student_profiles, refresh_tokens, users, companies CASCADE`
+    `TRUNCATE cgpa_change_requests, application_events, applications, jobs, student_profiles, refresh_tokens, users, companies CASCADE`
   );
 }
 
@@ -2099,4 +2099,551 @@ test('22. Readiness probe, production admin bootstrap without demo accounts, and
     process.env.NODE_ENV = prevNodeEnv;
     if (prevAllow !== undefined) process.env.ALLOW_DEMO_SEED = prevAllow;
   }
+});
+
+test('23. CGPA change approval workflow: direct edit blocked, eligibility preservation, RBAC isolation, withdraw/reject/approve, and historical snapshots', async () => {
+  await resetDb();
+  const admin = await seedAdmin();
+  const adminAuth = await loginAs(admin.email, admin.password);
+
+  await request(app)
+    .post('/admin/recruiters')
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ name: 'Recruiter One', email: 'rec-cgpa@test.dev', password: 'Password@123', companyName: 'CgpaCorp' });
+  const rec = await loginAs('rec-cgpa@test.dev');
+
+  // Create two jobs: openTo75 (minCgpa 7.5) and strict80 (minCgpa 8.0)
+  const openTo75Id = (
+    await request(app).post('/jobs').set('Authorization', `Bearer ${rec.token}`).send({
+      title: 'Backend Developer',
+      type: 'placement',
+      minCgpa: 7.5,
+      maxBacklogs: 0,
+      allowedBranches: ['CSE'],
+      deadline: futureIso(10),
+    })
+  ).body.id as string;
+
+  const strict80Id = (
+    await request(app).post('/jobs').set('Authorization', `Bearer ${rec.token}`).send({
+      title: 'Core Systems Engineer',
+      type: 'placement',
+      minCgpa: 8.0,
+      maxBacklogs: 0,
+      allowedBranches: ['CSE'],
+      deadline: futureIso(10),
+    })
+  ).body.id as string;
+
+  // Register Student A (7.82 CGPA) and Student B (8.50 CGPA)
+  const stuA = await request(app).post('/auth/register').send({
+    name: 'Meera Nair',
+    email: 'meera-cgpa@s.dev',
+    password: 'Password@123',
+    branch: 'CSE',
+    cgpa: 7.82,
+    backlogs: 0,
+  });
+  const stuB = await request(app).post('/auth/register').send({
+    name: 'Kabir Shah',
+    email: 'kabir-cgpa@s.dev',
+    password: 'Password@123',
+    branch: 'CSE',
+    cgpa: 8.5,
+    backlogs: 0,
+  });
+  assert.equal(stuA.status, 201);
+  assert.equal(stuB.status, 201);
+  await uploadResumeFor(stuA.body.accessToken);
+
+  // Student A applies to openTo75 while verified CGPA is 7.82 -> snapshot should capture 7.82
+  const earlyApp = await request(app)
+    .post(`/jobs/${openTo75Id}/apply`)
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`);
+  assert.equal(earlyApp.status, 201);
+
+  // 1) Student attempts to directly edit CGPA via PUT /students/me -> 400 CGPA_DIRECT_UPDATE_FORBIDDEN
+  const directCgpaRes = await request(app)
+    .put('/students/me')
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`)
+    .send({ branch: 'CSE', cgpa: 9.5, backlogs: 0 });
+  assert.equal(directCgpaRes.status, 400);
+  assert.equal(directCgpaRes.body.code, 'CGPA_DIRECT_UPDATE_FORBIDDEN');
+  assert.ok(directCgpaRes.body.requestId);
+
+  // Legitimate profile update (branch + backlogs without cgpa) succeeds and keeps CGPA unchanged
+  const okProfileRes = await request(app)
+    .put('/students/me')
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`)
+    .send({ branch: 'CSE', backlogs: 0 });
+  assert.equal(okProfileRes.status, 200);
+
+  // 2) Validation checks: invalid CGPA & same CGPA
+  const invalidCgpaRes = await request(app)
+    .post('/cgpa-requests')
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`)
+    .send({ requestedCgpa: 10.5, reason: 'Invalid value test' });
+  assert.equal(invalidCgpaRes.status, 400);
+  assert.equal(invalidCgpaRes.body.code, 'INVALID_CGPA');
+
+  const tooManyDecimals = await request(app)
+    .post('/cgpa-requests')
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`)
+    .send({ requestedCgpa: 8.345, reason: 'Too many decimal digits' });
+  assert.equal(tooManyDecimals.status, 400);
+  assert.equal(tooManyDecimals.body.code, 'INVALID_CGPA');
+
+  const sameCgpaRes = await request(app)
+    .post('/cgpa-requests')
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`)
+    .send({ requestedCgpa: 7.82, reason: 'Same value test' });
+  assert.equal(sameCgpaRes.status, 400);
+  assert.equal(sameCgpaRes.body.code, 'CGPA_UNCHANGED');
+
+  // 3) Upload optional supporting academic PDF and submit request 7.82 -> 8.34
+  const docSign = await request(app)
+    .post('/uploads/cgpa-doc/sign')
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`);
+  assert.equal(docSign.status, 200);
+  assert.ok((docSign.body.key as string).startsWith(`staging/cgpa-docs/${stuA.body.user.id}/`));
+  const docPutUrl = new URL(docSign.body.uploadUrl as string);
+  const docPut = await request(app)
+    .put(docPutUrl.pathname + docPutUrl.search)
+    .set('Content-Type', 'application/pdf')
+    .send(Buffer.from('%PDF-1.4\n%SEMESTER_TRANSCRIPT_MEERA\n'));
+  assert.equal(docPut.status, 200);
+
+  const firstReqRes = await request(app)
+    .post('/cgpa-requests')
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`)
+    .send({
+      requestedCgpa: 8.34,
+      reason: 'Semester 6 results published after grade update',
+      documentKey: docSign.body.key,
+    });
+  assert.equal(firstReqRes.status, 201);
+  assert.equal(firstReqRes.body.previousCgpa, 7.82);
+  assert.equal(firstReqRes.body.requestedCgpa, 8.34);
+  assert.equal(firstReqRes.body.hasDocument, true);
+  assert.equal(firstReqRes.body.status, 'pending');
+  const req1Id = firstReqRes.body.id as string;
+
+  // Duplicate pending request -> 409 CGPA_REQUEST_ALREADY_PENDING
+  const dupPending = await request(app)
+    .post('/cgpa-requests')
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`)
+    .send({ requestedCgpa: 8.4, reason: 'Second pending attempt' });
+  assert.equal(dupPending.status, 409);
+  assert.equal(dupPending.body.code, 'CGPA_REQUEST_ALREADY_PENDING');
+
+  // Profile shows verified CGPA STILL 7.82 and pendingCgpaRequest populated
+  const mePending = await request(app)
+    .get('/students/me')
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`);
+  assert.equal(mePending.status, 200);
+  assert.equal(mePending.body.cgpa, 7.82);
+  assert.equal(mePending.body.pendingCgpaRequest.id, req1Id);
+  assert.equal(mePending.body.pendingCgpaRequest.requestedCgpa, 8.34);
+
+  // While pending, student remains INELIGIBLE for strict80 (minCgpa 8.0)
+  const eligPending = await request(app)
+    .get(`/jobs/${strict80Id}/eligibility`)
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`);
+  assert.equal(eligPending.status, 200);
+  assert.equal(eligPending.body.eligible, false);
+  const blockedApply = await request(app)
+    .post(`/jobs/${strict80Id}/apply`)
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`);
+  assert.equal(blockedApply.status, 403);
+
+  // 4) Authorization & privacy: Recruiter and Student B blocked from CGPA requests & supporting doc
+  assert.equal(
+    (await request(app).get('/cgpa-requests/mine').set('Authorization', `Bearer ${rec.token}`)).status,
+    403
+  );
+  assert.equal(
+    (await request(app).get('/admin/cgpa-requests').set('Authorization', `Bearer ${rec.token}`)).status,
+    403
+  );
+  assert.equal(
+    (await request(app).post(`/admin/cgpa-requests/${req1Id}/approve`).set('Authorization', `Bearer ${stuA.body.accessToken}`).send({})).status,
+    403
+  );
+  assert.equal(
+    (await request(app).post(`/admin/cgpa-requests/${req1Id}/approve`).set('Authorization', `Bearer ${rec.token}`).send({})).status,
+    403
+  );
+  assert.equal(
+    (await request(app).post(`/cgpa-requests/${req1Id}/withdraw`).set('Authorization', `Bearer ${stuB.body.accessToken}`)).status,
+    403
+  );
+
+  const recDocRes = await request(app)
+    .get(`/uploads/cgpa-doc/${req1Id}/url`)
+    .set('Authorization', `Bearer ${rec.token}`);
+  assert.equal(recDocRes.status, 403);
+  assert.equal(recDocRes.body.code, 'CGPA_DOCUMENT_ACCESS_DENIED');
+
+  const otherStuDocRes = await request(app)
+    .get(`/uploads/cgpa-doc/${req1Id}/url`)
+    .set('Authorization', `Bearer ${stuB.body.accessToken}`);
+  assert.equal(otherStuDocRes.status, 403);
+  assert.equal(otherStuDocRes.body.code, 'CGPA_DOCUMENT_ACCESS_DENIED');
+
+  // Owning student & Admin CAN fetch supporting PDF with inline academic-document.pdf header
+  for (const tok of [stuA.body.accessToken as string, adminAuth.token]) {
+    const docUrlRes = await request(app)
+      .get(`/uploads/cgpa-doc/${req1Id}/url`)
+      .set('Authorization', `Bearer ${tok}`);
+    assert.equal(docUrlRes.status, 200);
+    const dl = new URL(docUrlRes.body.url as string);
+    const pdfRes = await request(app).get(dl.pathname + dl.search);
+    assert.equal(pdfRes.status, 200);
+    assert.equal(pdfRes.headers['content-disposition'], 'inline; filename="cgpa-supporting-document.pdf"');
+    assert.equal(pdfRes.headers['cache-control'], 'private, no-store');
+  }
+
+  // Recruiter applicant view ONLY exposes verified CGPA (7.82) and zero pending CGPA request fields
+  const recApplicantsPending = await request(app)
+    .get(`/jobs/${openTo75Id}/applications`)
+    .set('Authorization', `Bearer ${rec.token}`);
+  assert.equal(recApplicantsPending.status, 200);
+  const applicantPending = recApplicantsPending.body.data[0];
+  assert.equal(applicantPending.cgpa, 7.82);
+  assert.equal(applicantPending.appliedCgpa, 7.82);
+  assert.equal('requestedCgpa' in applicantPending, false);
+  assert.equal('pendingCgpaRequest' in applicantPending, false);
+
+  // 5) Student withdraws req1 -> stays in history, allows submitting req2
+  const withdrawRes = await request(app)
+    .post(`/cgpa-requests/${req1Id}/withdraw`)
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`);
+  assert.equal(withdrawRes.status, 200);
+  assert.equal(withdrawRes.body.status, 'withdrawn');
+
+  const req2Res = await request(app)
+    .post('/cgpa-requests')
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`)
+    .send({ requestedCgpa: 8.5, reason: 'Typo fixed after withdrawal' });
+  assert.equal(req2Res.status, 201);
+  const req2Id = req2Res.body.id as string;
+
+  // 6) Admin reject requires mandatory reason -> 400 CGPA_REJECTION_REASON_REQUIRED, then valid reject succeeds
+  const badReject = await request(app)
+    .post(`/admin/cgpa-requests/${req2Id}/reject`)
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ note: '  ' });
+  assert.equal(badReject.status, 400);
+  assert.equal(badReject.body.code, 'CGPA_REJECTION_REASON_REQUIRED');
+
+  const okReject = await request(app)
+    .post(`/admin/cgpa-requests/${req2Id}/reject`)
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ note: 'No official grade sheet attached for 8.50 claim' });
+  assert.equal(okReject.status, 200);
+  assert.equal(okReject.body.status, 'rejected');
+
+  // Verified CGPA remains 7.82 after rejection
+  const meAfterReject = await request(app)
+    .get('/students/me')
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`);
+  assert.equal(meAfterReject.body.cgpa, 7.82);
+  assert.equal(meAfterReject.body.pendingCgpaRequest, null);
+
+  // 7) Student submits req3 (8.34) -> Admin lists queue & approves -> verified CGPA becomes 8.34 atomically
+  const req3Res = await request(app)
+    .post('/cgpa-requests')
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`)
+    .send({ requestedCgpa: 8.34, reason: 'Verified against updated semester grade card' });
+  assert.equal(req3Res.status, 201);
+  const req3Id = req3Res.body.id as string;
+
+  const adminQueue = await request(app)
+    .get('/admin/cgpa-requests?status=pending&search=Meera')
+    .set('Authorization', `Bearer ${adminAuth.token}`);
+  assert.equal(adminQueue.status, 200);
+  assert.equal(adminQueue.body.pendingCount, 1);
+  assert.equal(adminQueue.body.data.length, 1);
+  assert.equal(adminQueue.body.data[0].id, req3Id);
+
+  const approveRes = await request(app)
+    .post(`/admin/cgpa-requests/${req3Id}/approve`)
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ note: 'Confirmed with controller of examinations' });
+  assert.equal(approveRes.status, 200);
+  assert.equal(approveRes.body.status, 'approved');
+  assert.equal(approveRes.body.verifiedCgpa, 8.34);
+
+  // Repeated approval -> 409 CGPA_REQUEST_ALREADY_RESOLVED
+  const repeatApprove = await request(app)
+    .post(`/admin/cgpa-requests/${req3Id}/approve`)
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({});
+  assert.equal(repeatApprove.status, 409);
+  assert.equal(repeatApprove.body.code, 'CGPA_REQUEST_ALREADY_RESOLVED');
+
+  // Student history retains all 3 requests (approved, rejected, withdrawn)
+  const myHistory = await request(app)
+    .get('/cgpa-requests/mine')
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`);
+  assert.equal(myHistory.status, 200);
+  assert.equal(myHistory.body.pagination.total, 3);
+  assert.deepEqual(
+    myHistory.body.data.map((r: any) => r.status),
+    ['approved', 'rejected', 'withdrawn']
+  );
+
+  // Eligibility IMMEDIATELY flips to eligible for strict80 (8.34 >= 8.0), and student can now apply!
+  const eligApproved = await request(app)
+    .get(`/jobs/${strict80Id}/eligibility`)
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`);
+  assert.equal(eligApproved.status, 200);
+  assert.equal(eligApproved.body.eligible, true);
+  const nowAllowedApply = await request(app)
+    .post(`/jobs/${strict80Id}/apply`)
+    .set('Authorization', `Bearer ${stuA.body.accessToken}`);
+  assert.equal(nowAllowedApply.status, 201);
+
+  // Existing early application is untouched, preserves appliedCgpa=7.82 snapshot, while verified cgpa=8.34!
+  const recApplicantsAfter = await request(app)
+    .get(`/jobs/${openTo75Id}/applications`)
+    .set('Authorization', `Bearer ${rec.token}`);
+  assert.equal(recApplicantsAfter.status, 200);
+  assert.equal(recApplicantsAfter.body.data.length, 1);
+  assert.equal(recApplicantsAfter.body.data[0].status, 'applied');
+  assert.equal(recApplicantsAfter.body.data[0].cgpa, 8.34);
+  assert.equal(recApplicantsAfter.body.data[0].appliedCgpa, 7.82);
+});
+
+test('24. CGPA concurrency (duplicate submit, approve vs reject, withdraw vs approve), stale baseline, transaction rollback & upload errors', async () => {
+  await resetDb();
+  const admin = await seedAdmin();
+  const adminAuth = await loginAs(admin.email, admin.password);
+
+  const stu = await request(app).post('/auth/register').send({
+    name: 'Race Student',
+    email: 'race-cgpa@s.dev',
+    password: 'Password@123',
+    branch: 'ECE',
+    cgpa: 7.4,
+    backlogs: 0,
+  });
+  const stuToken = stu.body.accessToken as string;
+  const stuId = stu.body.user.id as string;
+
+  // 1) Concurrent duplicate submissions -> exactly 1x 201 and 1x 409 CGPA_REQUEST_ALREADY_PENDING (no 500)
+  const [sub1, sub2] = await Promise.all([
+    request(app)
+      .post('/cgpa-requests')
+      .set('Authorization', `Bearer ${stuToken}`)
+      .send({ requestedCgpa: 8.1, reason: 'Concurrent submission one' }),
+    request(app)
+      .post('/cgpa-requests')
+      .set('Authorization', `Bearer ${stuToken}`)
+      .send({ requestedCgpa: 8.2, reason: 'Concurrent submission two' }),
+  ]);
+  const subStatuses = [sub1.status, sub2.status].sort((a, b) => a - b);
+  assert.deepEqual(subStatuses, [201, 409]);
+  const winningReqId = (sub1.status === 201 ? sub1.body.id : sub2.body.id) as string;
+  const losingSub = sub1.status === 409 ? sub1 : sub2;
+  assert.equal(losingSub.body.code, 'CGPA_REQUEST_ALREADY_PENDING');
+
+  // 2) Concurrent approve vs reject on winningReqId -> exactly 1x 200 and 1x 409 CGPA_REQUEST_ALREADY_RESOLVED
+  const [appRes, rejRes] = await Promise.all([
+    request(app)
+      .post(`/admin/cgpa-requests/${winningReqId}/approve`)
+      .set('Authorization', `Bearer ${adminAuth.token}`)
+      .send({ note: 'Approve race' }),
+    request(app)
+      .post(`/admin/cgpa-requests/${winningReqId}/reject`)
+      .set('Authorization', `Bearer ${adminAuth.token}`)
+      .send({ note: 'Reject race reason' }),
+  ]);
+  assert.deepEqual([appRes.status, rejRes.status].sort((a, b) => a - b), [200, 409]);
+  const conflictRes = appRes.status === 409 ? appRes : rejRes;
+  assert.equal(conflictRes.body.code, 'CGPA_REQUEST_ALREADY_RESOLVED');
+
+  // 3) Concurrent withdraw vs approve -> 1x 200 and 1x 409 CGPA_REQUEST_ALREADY_RESOLVED
+  const curProfile = await request(app).get('/students/me').set('Authorization', `Bearer ${stuToken}`);
+  const nextVal = curProfile.body.cgpa === 8.5 ? 8.6 : 8.5;
+  const req2 = await request(app)
+    .post('/cgpa-requests')
+    .set('Authorization', `Bearer ${stuToken}`)
+    .send({ requestedCgpa: nextVal, reason: 'Withdraw vs approve race test' });
+  assert.equal(req2.status, 201);
+
+  const [wRes, aRes] = await Promise.all([
+    request(app)
+      .post(`/cgpa-requests/${req2.body.id}/withdraw`)
+      .set('Authorization', `Bearer ${stuToken}`),
+    request(app)
+      .post(`/admin/cgpa-requests/${req2.body.id}/approve`)
+      .set('Authorization', `Bearer ${adminAuth.token}`)
+      .send({}),
+  ]);
+  assert.deepEqual([wRes.status, aRes.status].sort((a, b) => a - b), [200, 409]);
+
+  // 4) Stale request protection: if verified CGPA changed after request submission -> 409 CGPA_REQUEST_STALE
+  const latestProfile = await request(app).get('/students/me').set('Authorization', `Bearer ${stuToken}`);
+  const staleTarget = latestProfile.body.cgpa === 9.1 ? 9.2 : 9.1;
+  const staleReq = await request(app)
+    .post('/cgpa-requests')
+    .set('Authorization', `Bearer ${stuToken}`)
+    .send({ requestedCgpa: staleTarget, reason: 'Submitted before out-of-band baseline update' });
+  assert.equal(staleReq.status, 201);
+
+  await pool.query(`UPDATE student_profiles SET cgpa = 7.99 WHERE user_id = $1`, [stuId]);
+  const staleApprove = await request(app)
+    .post(`/admin/cgpa-requests/${staleReq.body.id}/approve`)
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({});
+  assert.equal(staleApprove.status, 409);
+  assert.equal(staleApprove.body.code, 'CGPA_REQUEST_STALE');
+  // Withdraw stale request so we can test rollback next
+  await request(app)
+    .post(`/cgpa-requests/${staleReq.body.id}/withdraw`)
+    .set('Authorization', `Bearer ${stuToken}`);
+
+  // 5) Transaction rollback verification: force DB failure during approval update -> status remains 'pending'
+  const rbReq = await request(app)
+    .post('/cgpa-requests')
+    .set('Authorization', `Bearer ${stuToken}`)
+    .send({ requestedCgpa: 8.88, reason: 'Verify atomic transaction rollback' });
+  assert.equal(rbReq.status, 201);
+
+  await pool.query(`
+    CREATE OR REPLACE FUNCTION test_fail_cgpa_update() RETURNS trigger AS $$
+    BEGIN
+      RAISE EXCEPTION 'simulated db failure during approval';
+    END;
+    $$ LANGUAGE plpgsql;
+    DROP TRIGGER IF EXISTS trg_test_fail_cgpa_update ON cgpa_change_requests;
+    CREATE TRIGGER trg_test_fail_cgpa_update
+      BEFORE UPDATE ON cgpa_change_requests
+      FOR EACH ROW
+      WHEN (NEW.status = 'approved')
+      EXECUTE FUNCTION test_fail_cgpa_update();
+  `);
+  try {
+    const failedApprove = await request(app)
+      .post(`/admin/cgpa-requests/${rbReq.body.id}/approve`)
+      .set('Authorization', `Bearer ${adminAuth.token}`)
+      .send({});
+    assert.equal(failedApprove.status, 500);
+    assert.equal(failedApprove.body.code, 'INTERNAL_ERROR');
+    assert.ok(!JSON.stringify(failedApprove.body).includes('simulated db failure'));
+
+    // Student verified CGPA MUST have rolled back to 7.99 and request MUST still be pending
+    const { rows: spCheck } = await pool.query<{ cgpa: number }>(
+      `SELECT cgpa::float AS cgpa FROM student_profiles WHERE user_id = $1`,
+      [stuId]
+    );
+    const { rows: reqCheck } = await pool.query<{ status: string }>(
+      `SELECT status FROM cgpa_change_requests WHERE id = $1`,
+      [rbReq.body.id]
+    );
+    assert.equal(spCheck[0].cgpa, 7.99);
+    assert.equal(reqCheck[0].status, 'pending');
+  } finally {
+    await pool.query(`
+      DROP TRIGGER IF EXISTS trg_test_fail_cgpa_update ON cgpa_change_requests;
+      DROP FUNCTION IF EXISTS test_fail_cgpa_update();
+    `);
+  }
+
+  // 6) Upload error semantics: wrong Content-Type -> 415 UNSUPPORTED_MEDIA_TYPE, bad PDF -> 400 INVALID_PDF
+  const docSign = await request(app)
+    .post('/uploads/cgpa-doc/sign')
+    .set('Authorization', `Bearer ${stuToken}`);
+  const putUrl = new URL(docSign.body.uploadUrl as string);
+
+  const wrongType = await request(app)
+    .put(putUrl.pathname + putUrl.search)
+    .set('Content-Type', 'text/plain')
+    .send('plain text');
+  assert.equal(wrongType.status, 415);
+  assert.equal(wrongType.body.code, 'UNSUPPORTED_MEDIA_TYPE');
+
+  const badPdf = await request(app)
+    .put(putUrl.pathname + putUrl.search)
+    .set('Content-Type', 'application/pdf')
+    .send(Buffer.from('<html>not a pdf</html>'));
+  assert.equal(badPdf.status, 400);
+  assert.equal(badPdf.body.code, 'INVALID_PDF');
+});
+
+test('25. Standardized error handling: X-Request-Id correlation, malformed JSON 400, 404 shape, and production redaction', async () => {
+  // Custom safe X-Request-Id is echoed in header and error body
+  const notFoundRes = await request(app)
+    .get('/nonexistent-route-check')
+    .set('X-Request-Id', 'req-test-corr-1234');
+  assert.equal(notFoundRes.status, 404);
+  assert.equal(notFoundRes.headers['x-request-id'], 'req-test-corr-1234');
+  assert.equal(notFoundRes.body.code, 'NOT_FOUND');
+  assert.equal(notFoundRes.body.requestId, 'req-test-corr-1234');
+
+  // Malformed JSON -> 400 INVALID_JSON (never 500)
+  const badJsonRes = await request(app)
+    .post('/auth/login')
+    .set('Content-Type', 'application/json')
+    .send('{"email": "broken"');
+  assert.equal(badJsonRes.status, 400);
+  assert.equal(badJsonRes.body.code, 'INVALID_JSON');
+  assert.ok(typeof badJsonRes.body.requestId === 'string' && badJsonRes.body.requestId.length >= 8);
+  assert.equal(badJsonRes.body.stack, undefined);
+});
+
+test('26. Same-origin proxy cookie path (/api/auth), rotation, logout clearing, and strict Origin CSRF enforcement', async () => {
+  await resetDb();
+  const proxiedApp = createApp({
+    authRateLimit: { max: 1000, windowMs: 60_000 },
+    cookiePath: '/api/auth',
+    csrf: { trustedOrigin: 'https://opportunityhub.vercel.app', enforceHeaderWithoutOrigin: true },
+  });
+
+  const reg = await request(proxiedApp).post('/auth/register').send({
+    name: 'Proxy Student',
+    email: 'proxy-stu@s.dev',
+    password: 'Password@123',
+    branch: 'CSE',
+    cgpa: 8.4,
+    backlogs: 0,
+  });
+  assert.equal(reg.status, 201);
+  const loginSetCookies = extractCookies(reg);
+  assert.ok(
+    loginSetCookies.some((c) => c.includes('oh_refresh=') && c.includes('Path=/api/auth') && c.includes('HttpOnly') && c.includes('SameSite=Lax')),
+    `Expected Path=/api/auth HttpOnly SameSite=Lax cookie, got: ${loginSetCookies.join('; ')}`
+  );
+
+  // Untrusted Origin MUST still be rejected even with X-Requested-With present
+  const evilRefresh = await request(proxiedApp)
+    .post('/auth/refresh')
+    .set('Cookie', cookieHeader(reg))
+    .set('Origin', 'https://evil.example')
+    .set('X-Requested-With', 'OpportunityHub');
+  assert.equal(evilRefresh.status, 403);
+
+  // Trusted Vercel Origin rotates cookie cleanly with Path=/api/auth
+  const okRefresh = await request(proxiedApp)
+    .post('/auth/refresh')
+    .set('Cookie', cookieHeader(reg))
+    .set('Origin', 'https://opportunityhub.vercel.app')
+    .set('X-Requested-With', 'OpportunityHub');
+  assert.equal(okRefresh.status, 200);
+  const rotatedCookies = extractCookies(okRefresh);
+  assert.ok(rotatedCookies.some((c) => c.includes('oh_refresh=') && c.includes('Path=/api/auth')));
+
+  // Logout clears the cookie using the exact matching Path=/api/auth
+  const logoutRes = await request(proxiedApp)
+    .post('/auth/logout')
+    .set('Cookie', cookieHeader(okRefresh))
+    .set('Origin', 'https://opportunityhub.vercel.app')
+    .set('X-Requested-With', 'OpportunityHub');
+  assert.equal(logoutRes.status, 204);
+  const clearedCookies = extractCookies(logoutRes);
+  assert.ok(
+    clearedCookies.some((c) => c.includes('oh_refresh=;') && c.includes('Path=/api/auth')),
+    `Expected cleared cookie with Path=/api/auth, got: ${clearedCookies.join('; ')}`
+  );
 });

@@ -3,7 +3,6 @@ import { ApiError, api, buildQueryString } from './client';
 
 export interface UpdateProfilePayload {
   branch: string;
-  cgpa: number;
   backlogs: number;
 }
 

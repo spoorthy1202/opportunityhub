@@ -1,4 +1,5 @@
 import Link from 'next/link';
+import { BrandLogo } from '@/components/BrandLogo';
 import Footer from '@/components/Footer';
 
 export default function PrivacyPage() {
@@ -11,8 +12,7 @@ export default function PrivacyPage() {
       <header className="nav">
         <div className="nav-inner">
           <Link href="/" className="brand">
-            <span className="brand-mark">OH</span>
-            <span className="brand-name">OpportunityHub</span>
+            <BrandLogo />
           </Link>
           <div className="nav-links">
             <Link href="/" className="nav-link">

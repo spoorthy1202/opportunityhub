@@ -1,5 +1,7 @@
 # OpportunityHub — Portable AWS Deployment Guide
 
+> **Status:** optional alternative. The planned hosting setup is Vercel + Render (see [../README.md](../README.md)). Nothing in this guide has been deployed, and no AWS resources have been created for this project. The bucket policy, CORS and lifecycle files in this folder also apply when AWS S3 is used as the object store for the Render backend.
+
 This guide documents how to deploy OpportunityHub onto AWS using your choice of compute topology (EC2 + Docker Compose, AWS Amplify + App Runner, ECS Fargate, etc.) while keeping PostgreSQL 16 (Amazon RDS) and PDF storage (Amazon S3) secure and portable.
 
 > **Verification boundary:** Backend unit tests in this repository verify S3 presigning, `If-None-Match: *`, ETag-pinned verification, and `412` race handling against a **mocked S3 client**. Before going live, complete the **Live S3 & RDS Verification Checklist** at the end of this document against your actual AWS bucket and RDS instance.

@@ -11,11 +11,12 @@
       ],
       "Resource": [
         "arn:aws:s3:::REPLACE_WITH_YOUR_BUCKET_NAME/staging/resumes/*",
-        "arn:aws:s3:::REPLACE_WITH_YOUR_BUCKET_NAME/staging/jds/*"
+        "arn:aws:s3:::REPLACE_WITH_YOUR_BUCKET_NAME/staging/jds/*",
+        "arn:aws:s3:::REPLACE_WITH_YOUR_BUCKET_NAME/staging/cgpa-docs/*"
       ]
     },
     {
-      "Sid": "ImmutableConfirmedResumesAndJds",
+      "Sid": "ImmutableConfirmedDocuments",
       "Effect": "Allow",
       "Action": [
         "s3:PutObject",
@@ -23,7 +24,8 @@
       ],
       "Resource": [
         "arn:aws:s3:::REPLACE_WITH_YOUR_BUCKET_NAME/resumes/*",
-        "arn:aws:s3:::REPLACE_WITH_YOUR_BUCKET_NAME/jds/*"
+        "arn:aws:s3:::REPLACE_WITH_YOUR_BUCKET_NAME/jds/*",
+        "arn:aws:s3:::REPLACE_WITH_YOUR_BUCKET_NAME/cgpa-docs/*"
       ]
     }
   ]

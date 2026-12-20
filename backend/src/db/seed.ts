@@ -316,6 +316,18 @@ async function runSeedUnlocked() {
     deadlineDaysFromNow: 25,
   });
 
+  await ensureJob({
+    companyId: meridianId,
+    createdBy: meridianRecId,
+    title: 'Associate QA Engineer',
+    description: 'Automated regression testing, API contract verification, and release readiness open to 6.0+ CGPA students',
+    type: 'placement',
+    minCgpa: 6.0,
+    maxBacklogs: 1,
+    allowedBranches: [],
+    deadlineDaysFromNow: 22,
+  });
+
   // One idempotent multi-profile demonstration drive (leaves all 6 legacy jobs untouched)
   await ensureJob({
     companyId: acmeId,

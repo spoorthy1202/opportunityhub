@@ -5,18 +5,27 @@ import { env } from '../config/env';
 import { queryOne, withTx } from '../db/pool';
 import { authenticate, currentUser, requireRole } from '../middleware/auth';
 import { AuthRateLimitOptions, createUploadSignRateLimiter } from '../middleware/rateLimit';
-import { asyncHandler, badRequest, forbidden, notFound, parse, parseUuid } from '../utils/errors';
+import {
+  asyncHandler,
+  badRequest,
+  forbidden,
+  notFound,
+  parse,
+  parseUuid,
+  unsupportedMediaType,
+} from '../utils/errors';
 import {
   assertValidConfirmedKey,
   assertValidStagingKey,
   confirmedFileExists,
   createSignedDownloadUrl,
   createSignedUpload,
+  downloadFilenameForKey,
   filePathFor,
   isConfirmedResumeKey,
-  isJdKey,
   isStagedResumeKey,
   newResumeKey,
+  newStagedCgpaDocKey,
   newStagedJdKey,
   newStagedResumeKey,
   promoteStagedPdf,
@@ -28,7 +37,7 @@ export function createUploadRouter(rateLimitOpts?: AuthRateLimitOptions) {
   const router = Router();
   const signLimiter = createUploadSignRateLimiter(rateLimitOpts);
 
-  /* ---- Step 1a (student): ask for a short-lived signed PUT URL to a staging key ---- */
+  /* ---- Step 1a (student): ask for a short-lived signed PUT URL to a staging resume key ---- */
   router.post(
     '/resume/sign',
     authenticate,
@@ -78,21 +87,52 @@ export function createUploadRouter(rateLimitOpts?: AuthRateLimitOptions) {
     })
   );
 
+  /* ---- Step 1c (student): ask for a short-lived signed PUT URL for a CGPA supporting PDF ---- */
+  router.post(
+    '/cgpa-doc/sign',
+    authenticate,
+    requireRole('student'),
+    signLimiter,
+    asyncHandler(async (req, res) => {
+      const key = newStagedCgpaDocKey(currentUser(req).id);
+      const { uploadUrl, headers } = await createSignedUpload(key, 300);
+      res.json({
+        key,
+        uploadUrl,
+        method: 'PUT',
+        contentType: 'application/pdf',
+        headers,
+      });
+    })
+  );
+
   /* ---- Step 2 (local provider only): PUT the PDF straight to the signed staging URL.
           Write-once (`wx`) prevents reusing an upload URL to overwrite an existing upload.
           When STORAGE_PROVIDER=s3, browsers upload directly to S3 and these routes are not mounted. ---- */
   if (env.STORAGE_PROVIDER === 'local') {
     router.put(
       '/local',
+      (req, _res, next) => {
+        if (!req.is('application/pdf')) {
+          return next(unsupportedMediaType('Only application/pdf uploads are supported'));
+        }
+        next();
+      },
       express.raw({ type: 'application/pdf', limit: '5mb' }),
       asyncHandler(async (req, res) => {
         const key = String(req.query.key ?? '');
         const expires = Number(req.query.expires);
         const sig = String(req.query.sig ?? '');
         assertValidStagingKey(key);
-        if (!verifySignature('PUT', key, expires, sig)) throw forbidden('Invalid or expired upload URL');
-        if (!Buffer.isBuffer(req.body) || req.body.length === 0) throw badRequest('Send the PDF as the request body');
-        if (req.body.subarray(0, 4).toString() !== '%PDF') throw badRequest('File is not a valid PDF');
+        if (!verifySignature('PUT', key, expires, sig)) {
+          throw forbidden('Invalid or expired upload URL');
+        }
+        if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+          throw badRequest('Send the PDF as the request body', undefined, 'INVALID_PDF');
+        }
+        if (req.body.subarray(0, 4).toString() !== '%PDF') {
+          throw badRequest('File is not a valid PDF', undefined, 'INVALID_PDF');
+        }
         saveStagedFileOnce(key, req.body);
         res.status(200).json({ ok: true });
       })
@@ -227,6 +267,47 @@ export function createUploadRouter(rateLimitOpts?: AuthRateLimitOptions) {
     })
   );
 
+  /* ---- CGPA Supporting Academic Document Download: strictly private.
+          - admin: any CGPA request with an attached supporting document
+          - student: owning student only (other students receive 403)
+          - recruiter: ALWAYS 403 CGPA_DOCUMENT_ACCESS_DENIED ---- */
+  router.get(
+    '/cgpa-doc/:requestId/url',
+    authenticate,
+    asyncHandler(async (req, res) => {
+      const user = currentUser(req);
+      if (user.role === 'recruiter') {
+        throw forbidden(
+          'Recruiters are not authorized to access academic supporting documents',
+          'CGPA_DOCUMENT_ACCESS_DENIED'
+        );
+      }
+
+      const requestId = parseUuid(req.params.requestId, 'CGPA request ID');
+      const row = await queryOne<{ id: string; student_id: string; document_key: string | null }>(
+        `SELECT id, student_id, document_key FROM cgpa_change_requests WHERE id = $1`,
+        [requestId]
+      );
+      if (!row) throw notFound('CGPA change request not found', 'CGPA_REQUEST_NOT_FOUND');
+
+      if (user.role === 'student' && row.student_id !== user.id) {
+        throw forbidden(
+          'You are not authorized to access another student’s academic supporting document',
+          'CGPA_DOCUMENT_ACCESS_DENIED'
+        );
+      }
+
+      if (!row.document_key) {
+        throw notFound('No supporting document was attached to this CGPA change request');
+      }
+      if (!(await confirmedFileExists(row.document_key))) {
+        throw notFound('Supporting document file not found');
+      }
+
+      res.json({ url: await createSignedDownloadUrl(row.document_key, 120) });
+    })
+  );
+
   if (env.STORAGE_PROVIDER === 'local') {
     router.get(
       '/local',
@@ -238,7 +319,7 @@ export function createUploadRouter(rateLimitOpts?: AuthRateLimitOptions) {
         }
         const p = filePathFor(key);
         if (!fs.existsSync(p)) throw notFound('File not found');
-        const filename = isJdKey(key) ? 'job-description.pdf' : 'resume.pdf';
+        const filename = downloadFilenameForKey(key);
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
         res.setHeader('Cache-Control', 'private, no-store');

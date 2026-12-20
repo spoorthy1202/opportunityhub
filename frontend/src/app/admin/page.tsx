@@ -3,19 +3,21 @@
 import { useCallback, useEffect, useState } from 'react';
 import RoleGuard from '@/components/RoleGuard';
 import { AlertBanner, DashboardSkeleton, Tabs } from '@/components/ui';
-import { ApiError, getAdminAnalytics } from '@/lib/api';
+import { ApiError, getAdminAnalytics, listAdminCgpaRequests } from '@/lib/api';
 import type { AdminAnalytics, AdminStudentRow } from '@/types/domain';
 import { AdminApplicationsPanel } from '@/features/admin/AdminApplicationsPanel';
 import { AdminApplyOnBehalfModal } from '@/features/admin/AdminApplyOnBehalfModal';
+import { AdminCgpaRequestsPanel } from '@/features/admin/AdminCgpaRequestsPanel';
 import { AdminOpportunitiesPanel } from '@/features/admin/AdminOpportunitiesPanel';
 import { AdminOverviewPanel } from '@/features/admin/AdminOverviewPanel';
 import { AdminRecruitersPanel } from '@/features/admin/AdminRecruitersPanel';
 import { AdminStudentsPanel } from '@/features/admin/AdminStudentsPanel';
 
-type AdminTab = 'overview' | 'opportunities' | 'applications' | 'students' | 'recruiters';
+type AdminTab = 'overview' | 'opportunities' | 'applications' | 'students' | 'cgpa' | 'recruiters';
 
 function AdminDashboard() {
   const [analytics, setAnalytics] = useState<AdminAnalytics | null>(null);
+  const [pendingCgpaCount, setPendingCgpaCount] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ kind: 'success' | 'error'; message: string } | null>(null);
@@ -28,8 +30,12 @@ function AdminDashboard() {
   const loadAnalytics = useCallback(async () => {
     setError(null);
     try {
-      const data = await getAdminAnalytics();
+      const [data, cgpaRes] = await Promise.all([
+        getAdminAnalytics(),
+        listAdminCgpaRequests({ status: 'pending', page: 1, limit: 1 }),
+      ]);
       setAnalytics(data);
+      setPendingCgpaCount(cgpaRes.pendingCount);
     } catch (e) {
       setError(e instanceof ApiError ? e.message : 'Unable to load placement analytics');
     } finally {
@@ -138,6 +144,11 @@ function AdminDashboard() {
             count: analytics?.overview.students,
           },
           {
+            id: 'cgpa',
+            label: 'CGPA Requests',
+            count: pendingCgpaCount,
+          },
+          {
             id: 'recruiters',
             label: 'Recruiters & Companies',
             count: analytics?.overview.companies,
@@ -167,6 +178,14 @@ function AdminDashboard() {
         <AdminStudentsPanel
           refreshSignal={refreshSignal}
           onAddStudentToRole={(student) => openApplyModal(student)}
+        />
+      )}
+
+      {activeTab === 'cgpa' && (
+        <AdminCgpaRequestsPanel
+          refreshSignal={refreshSignal}
+          onMutated={handleMutated}
+          onPendingCountChange={setPendingCgpaCount}
         />
       )}
 

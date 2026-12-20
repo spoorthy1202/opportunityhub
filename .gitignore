@@ -1,13 +1,41 @@
-node_modules
-dist
-.next
+# Dependencies and build output
+node_modules/
+dist/
+.next/
+out/
+*.tsbuildinfo
+next-env.d.ts
+
+# Environment files (only committed templates are allowed)
 .env
 .env.*
 !.env.example
 !.env.local.example
-uploads
-test-results
-playwright-report
+
+# Local resume / JD / demo uploads (STORAGE_PROVIDER=local)
+backend/uploads/
+backend/uploads-demo/
+
+# Test output
+coverage/
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Keys and certificates
 *.pem
-*.tsbuildinfo
-next-env.d.ts
+*.key
+
+# Vercel CLI project link
+.vercel/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
