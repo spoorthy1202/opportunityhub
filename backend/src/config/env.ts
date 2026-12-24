@@ -24,13 +24,14 @@ const schema = z
     JWT_REFRESH_SECRET: z.string().min(16),
     ACCESS_TTL: z.string().default('15m'),
     REFRESH_TTL_DAYS: z.coerce.number().default(7),
-    STORAGE_PROVIDER: z.enum(['local', 's3']).default('local'),
+    // PostgreSQL BYTEA storage is the default and sole production storage provider.
+    // `local` remains available strictly as an optional local-disk development fallback.
+    STORAGE_PROVIDER: z.enum(['postgres', 'local']).default('postgres'),
     UPLOAD_SIGNING_SECRET: z.string().min(16),
     UPLOAD_DIR: z.string().default('./uploads'),
-    AWS_REGION: optionalNonEmpty,
-    S3_BUCKET: optionalNonEmpty,
-    S3_ENDPOINT: optionalNonEmpty,
-    S3_FORCE_PATH_STYLE: optionalBool,
+    // Configurable PDF upload cap (default 4 MB to stay safely within Vercel's 4.5 MB proxy limit).
+    MAX_UPLOAD_MB: z.coerce.number().min(1).max(10).default(4),
+    // Accepts either an absolute URL (http://localhost:4000) or a relative proxy prefix (/api).
     PUBLIC_API_URL: z.string().default('http://localhost:4000'),
     CORS_ORIGIN: z.string().default('http://localhost:3000'),
     COOKIE_SECURE: optionalBool,
@@ -44,23 +45,6 @@ const schema = z
     TRUST_PROXY: z.coerce.number().int().min(0).default(0),
   })
   .superRefine((val, ctx) => {
-    if (val.STORAGE_PROVIDER === 's3') {
-      if (!val.AWS_REGION) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['AWS_REGION'],
-          message: 'AWS_REGION is required when STORAGE_PROVIDER=s3',
-        });
-      }
-      if (!val.S3_BUCKET) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['S3_BUCKET'],
-          message: 'S3_BUCKET is required when STORAGE_PROVIDER=s3',
-        });
-      }
-    }
-
     if (val.COOKIE_SAME_SITE === 'none' && val.COOKIE_SECURE === false) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,

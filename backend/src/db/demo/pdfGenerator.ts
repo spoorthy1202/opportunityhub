@@ -1,6 +1,4 @@
-import fs from 'fs';
-import path from 'path';
-import { filePathFor } from '../../services/storage';
+import { ensureConfirmedFile } from '../../services/storage';
 
 function escapePdfText(text: string): string {
   // Restrict to safe printable ASCII for compact, universally renderable Helvetica PDF streams.
@@ -103,14 +101,11 @@ export function buildCompactPdf(title: string, subtitle: string, lines: string[]
 }
 
 /**
- * Writes a synthetic PDF to the local storage path for `key` idempotently
- * (never overwrites an already-materialized file).
+ * Persists a synthetic PDF to the configured storage provider (`postgres` BYTEA or `local` disk)
+ * idempotently (never overwrites an already-materialized file).
  */
-export function ensureDemoPdfFile(key: string, pdfBytes: Buffer): void {
-  const target = filePathFor(key);
-  if (fs.existsSync(target)) return;
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(target, pdfBytes);
+export async function ensureDemoPdfFile(key: string, pdfBytes: Buffer, filename?: string): Promise<void> {
+  await ensureConfirmedFile(key, pdfBytes, filename);
 }
 
 const BRANCH_SKILLS: Record<string, { skills: string; project: string }> = {

@@ -284,7 +284,24 @@ CREATE TABLE IF NOT EXISTS cgpa_change_requests (
   )
 );
 
+-- PostgreSQL persistent binary PDF storage (BYTEA — never Base64).
+-- Ordinary metadata & listing queries read only key columns on student_profiles,
+-- applications, jobs, and cgpa_change_requests without touching binary content.
+CREATE TABLE IF NOT EXISTS stored_files (
+  id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  file_key   text NOT NULL UNIQUE,
+  filename   text NOT NULL,
+  mime_type  text NOT NULL DEFAULT 'application/pdf',
+  size_bytes integer NOT NULL CHECK (size_bytes > 0),
+  content    bytea NOT NULL,
+  is_staged  boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
 -- Indexes
+CREATE INDEX IF NOT EXISTS idx_stored_files_staged_created
+  ON stored_files (created_at)
+  WHERE is_staged = true;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_student_profiles_reg_no
   ON student_profiles (lower(btrim(registration_number)))
   WHERE registration_number IS NOT NULL;

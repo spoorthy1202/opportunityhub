@@ -37,7 +37,7 @@ const pastIso = (days = 2) => new Date(Date.now() - days * 86400_000).toISOStrin
 
 async function resetDb() {
   await pool.query(
-    `TRUNCATE cgpa_change_requests, application_events, applications, jobs, student_profiles, refresh_tokens, users, companies CASCADE`
+    `TRUNCATE stored_files, cgpa_change_requests, application_events, applications, jobs, student_profiles, refresh_tokens, users, companies CASCADE`
   );
 }
 
@@ -1031,9 +1031,9 @@ test('13. Authoritative application resume snapshot (no profile fallback) and sa
 
   // 4. Student replaces profile resume with V2 -> V1 must NOT be deleted because Role B references it!
   const keyV2 = await uploadPdfContent(stuToken, 'RESUME_V2');
-  const { fileExists } = await import('../services/storage');
-  assert.equal(fileExists(keyV1), true, 'Snapshot PDF referenced by application must be retained');
-  assert.equal(fileExists(keyV2), true);
+  const { confirmedFileExists } = await import('../services/storage');
+  assert.equal(await confirmedFileExists(keyV1), true, 'Snapshot PDF referenced by application must be retained');
+  assert.equal(await confirmedFileExists(keyV2), true);
 
   // Role B download serves V1; profile download serves V2; response includes no-store cache headers.
   const snapUrlRes = await request(app)
@@ -1062,9 +1062,9 @@ test('13. Authoritative application resume snapshot (no profile fallback) and sa
   const v2SignedPath = new URL(v2UrlBeforeReplace.body.url).pathname + new URL(v2UrlBeforeReplace.body.url).search;
 
   const keyV3 = await uploadPdfContent(stuToken, 'RESUME_V3');
-  assert.equal(fileExists(keyV1), true, 'Referenced snapshot V1 must remain on disk');
-  assert.equal(fileExists(keyV2), true, 'Superseded V2 is conservatively retained on disk');
-  assert.equal(fileExists(keyV3), true);
+  assert.equal(await confirmedFileExists(keyV1), true, 'Referenced snapshot V1 must remain stored');
+  assert.equal(await confirmedFileExists(keyV2), true, 'Superseded V2 is conservatively retained');
+  assert.equal(await confirmedFileExists(keyV3), true);
 
   // In-flight signed URL issued for V2 before V3 replacement still resolves cleanly.
   const v2AfterReplace = await request(app).get(v2SignedPath);
@@ -2056,7 +2056,7 @@ test('22. Readiness probe, production admin bootstrap without demo accounts, and
   // Readiness probe checks DB connectivity and reports storage provider
   const readyRes = await request(app).get('/health/ready');
   assert.equal(readyRes.status, 200);
-  assert.deepEqual(readyRes.body, { ok: true, db: 'up', storage: 'local' });
+  assert.deepEqual(readyRes.body, { ok: true, db: 'up', storage: 'postgres' });
 
   // Production admin bootstrap creates ONLY the configured admin (zero demo accounts or jobs)
   const { runBootstrapAdmin } = await import('../db/bootstrapAdmin');
@@ -2646,4 +2646,204 @@ test('26. Same-origin proxy cookie path (/api/auth), rotation, logout clearing, 
     clearedCookies.some((c) => c.includes('oh_refresh=;') && c.includes('Path=/api/auth')),
     `Expected cleared cookie with Path=/api/auth, got: ${clearedCookies.join('; ')}`
   );
+});
+
+test('27. PostgreSQL BYTEA file storage: persistence across restarts, oversized 413, invalid PDF 400, immutable snapshots, RBAC, and orphaned staging cleanup', async () => {
+  await resetDb();
+  const admin = await seedAdmin();
+  const adminAuth = await loginAs(admin.email, admin.password);
+
+  await request(app)
+    .post('/admin/recruiters')
+    .set('Authorization', `Bearer ${adminAuth.token}`)
+    .send({ name: 'Rec PG', email: 'rec-pg@test.dev', password: 'Password@123', companyName: 'PgCorp' });
+  const rec = await loginAs('rec-pg@test.dev');
+
+  const jobId = (
+    await request(app).post('/jobs').set('Authorization', `Bearer ${rec.token}`).send({
+      title: 'Postgres Storage Engineer',
+      type: 'placement',
+      minCgpa: 6.5,
+      maxBacklogs: 0,
+      allowedBranches: ['CSE'],
+      deadline: futureIso(10),
+    })
+  ).body.id as string;
+
+  const stu1 = await request(app).post('/auth/register').send({
+    name: 'Pg Student One',
+    email: 'pg-stu1@s.dev',
+    password: 'Password@123',
+    branch: 'CSE',
+    cgpa: 8.5,
+    backlogs: 0,
+  });
+  const stu2 = await request(app).post('/auth/register').send({
+    name: 'Pg Student Two',
+    email: 'pg-stu2@s.dev',
+    password: 'Password@123',
+    branch: 'CSE',
+    cgpa: 8.0,
+    backlogs: 0,
+  });
+
+  // 1) Oversized upload (> 4 MB default MAX_UPLOAD_MB) -> 413 FILE_TOO_LARGE
+  const overSign = await request(app)
+    .post('/uploads/resume/sign')
+    .set('Authorization', `Bearer ${stu1.body.accessToken}`);
+  assert.equal(overSign.status, 200);
+  const overPutUrl = new URL(overSign.body.uploadUrl as string);
+  const oversizedBuf = Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(4 * 1024 * 1024 + 1024)]);
+  const overRes = await request(app)
+    .put(overPutUrl.pathname + overPutUrl.search)
+    .set('Content-Type', 'application/pdf')
+    .send(oversizedBuf);
+  assert.equal(overRes.status, 413);
+  assert.equal(overRes.body.code, 'FILE_TOO_LARGE');
+
+  // 2) Invalid non-PDF upload -> 400 INVALID_PDF
+  const badRes = await request(app)
+    .put(overPutUrl.pathname + overPutUrl.search)
+    .set('Content-Type', 'application/pdf')
+    .send(Buffer.from('NOT_A_PDF_PAYLOAD'));
+  assert.equal(badRes.status, 400);
+  assert.equal(badRes.body.code, 'INVALID_PDF');
+
+  // 3) Upload Resume V1 into PostgreSQL BYTEA, confirm, apply, then replace with Resume V2
+  const v1Sign = await request(app)
+    .post('/uploads/resume/sign')
+    .set('Authorization', `Bearer ${stu1.body.accessToken}`);
+  const v1Url = new URL(v1Sign.body.uploadUrl as string);
+  assert.equal(
+    (
+      await request(app)
+        .put(v1Url.pathname + v1Url.search)
+        .set('Content-Type', 'application/pdf')
+        .set('X-Upload-Filename', 'resume-v1.pdf')
+        .send(Buffer.from('%PDF-1.4\n%PG_BYTEA_RESUME_V1\n'))
+    ).status,
+    200
+  );
+  const v1Confirm = await request(app)
+    .post('/uploads/resume/confirm')
+    .set('Authorization', `Bearer ${stu1.body.accessToken}`)
+    .send({ key: v1Sign.body.key });
+  assert.equal(v1Confirm.status, 200);
+
+  // Verify raw binary storage in stored_files (not Base64, is_staged=false, accurate size_bytes)
+  const { rows: sfRows } = await pool.query<{
+    filename: string;
+    mime_type: string;
+    size_bytes: number;
+    is_staged: boolean;
+    content: Buffer;
+  }>(`SELECT filename, mime_type, size_bytes, is_staged, content FROM stored_files WHERE file_key = $1`, [
+    v1Confirm.body.key,
+  ]);
+  assert.equal(sfRows.length, 1);
+  assert.equal(sfRows[0].filename, 'resume-v1.pdf');
+  assert.equal(sfRows[0].mime_type, 'application/pdf');
+  assert.equal(sfRows[0].is_staged, false);
+  assert.equal(sfRows[0].content.toString('utf8'), '%PDF-1.4\n%PG_BYTEA_RESUME_V1\n');
+  assert.equal(sfRows[0].size_bytes, sfRows[0].content.length);
+
+  // Apply (captures V1 snapshot), then replace profile resume with V2
+  const applyRes = await request(app)
+    .post(`/jobs/${jobId}/apply`)
+    .set('Authorization', `Bearer ${stu1.body.accessToken}`);
+  assert.equal(applyRes.status, 201);
+  const appId = applyRes.body.id as string;
+
+  const v2Sign = await request(app)
+    .post('/uploads/resume/sign')
+    .set('Authorization', `Bearer ${stu1.body.accessToken}`);
+  const v2Url = new URL(v2Sign.body.uploadUrl as string);
+  assert.equal(
+    (
+      await request(app)
+        .put(v2Url.pathname + v2Url.search)
+        .set('Content-Type', 'application/pdf')
+        .set('X-Upload-Filename', 'resume-v2.pdf')
+        .send(Buffer.from('%PDF-1.4\n%PG_BYTEA_RESUME_V2\n'))
+    ).status,
+    200
+  );
+  assert.equal(
+    (
+      await request(app)
+        .post('/uploads/resume/confirm')
+        .set('Authorization', `Bearer ${stu1.body.accessToken}`)
+        .send({ key: v2Sign.body.key })
+    ).status,
+    200
+  );
+
+  // 4) Simulate full backend restart with a fresh Express instance (zero filesystem dependency!)
+  const restartedApp = createApp({ authRateLimit: { max: 1000, windowMs: 60_000 } });
+
+  // Unauthorized student 2 MUST NOT access student 1's resume or application snapshot
+  assert.equal(
+    (
+      await request(restartedApp)
+        .get(`/uploads/resume/${stu1.body.user.id}/url`)
+        .set('Authorization', `Bearer ${stu2.body.accessToken}`)
+    ).status,
+    403
+  );
+  assert.equal(
+    (
+      await request(restartedApp)
+        .get(`/uploads/resume/${stu1.body.user.id}/url?applicationId=${appId}`)
+        .set('Authorization', `Bearer ${stu2.body.accessToken}`)
+    ).status,
+    403
+  );
+
+  // After restart: profile URL serves V2 from PostgreSQL BYTEA
+  const profUrlRes = await request(restartedApp)
+    .get(`/uploads/resume/${stu1.body.user.id}/url`)
+    .set('Authorization', `Bearer ${stu1.body.accessToken}`);
+  assert.equal(profUrlRes.status, 200);
+  const profDl = new URL(profUrlRes.body.url as string);
+  const profPdf = await request(restartedApp).get(profDl.pathname + profDl.search);
+  assert.equal(profPdf.status, 200);
+  assert.ok(profPdf.body.toString('utf8').includes('PG_BYTEA_RESUME_V2'));
+
+  // After restart: application snapshot URL STILL serves immutable V1 from PostgreSQL BYTEA
+  const snapUrlRes = await request(restartedApp)
+    .get(`/uploads/resume/${stu1.body.user.id}/url?applicationId=${appId}`)
+    .set('Authorization', `Bearer ${rec.token}`);
+  assert.equal(snapUrlRes.status, 200);
+  const snapDl = new URL(snapUrlRes.body.url as string);
+  const snapPdf = await request(restartedApp).get(snapDl.pathname + snapDl.search);
+  assert.equal(snapPdf.status, 200);
+  assert.ok(snapPdf.body.toString('utf8').includes('PG_BYTEA_RESUME_V1'));
+
+  // 5) Orphaned staged upload cleanup deletes ONLY old staged rows and preserves confirmed V1 & V2
+  const orphanSign = await request(restartedApp)
+    .post('/uploads/resume/sign')
+    .set('Authorization', `Bearer ${stu1.body.accessToken}`);
+  const orphanUrl = new URL(orphanSign.body.uploadUrl as string);
+  assert.equal(
+    (
+      await request(restartedApp)
+        .put(orphanUrl.pathname + orphanUrl.search)
+        .set('Content-Type', 'application/pdf')
+        .send(Buffer.from('%PDF-1.4\n%ORPHAN_STAGED\n'))
+    ).status,
+    200
+  );
+  await pool.query(
+    `UPDATE stored_files SET created_at = now() - interval '2 hours' WHERE file_key = $1`,
+    [orphanSign.body.key]
+  );
+  const { pruneExpiredStagedFiles } = await import('../services/storage');
+  const pruned = await pruneExpiredStagedFiles(60);
+  assert.equal(pruned, 1);
+
+  const { rows: remaining } = await pool.query<{ is_staged: boolean }>(
+    `SELECT is_staged FROM stored_files`
+  );
+  assert.equal(remaining.length, 2);
+  assert.ok(remaining.every((r) => r.is_staged === false));
 });

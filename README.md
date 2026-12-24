@@ -53,8 +53,7 @@ It replaces ad-hoc spreadsheets and email threads with dedicated workspaces for 
 | --- | --- |
 | **Frontend** | Next.js 14 (App Router, standalone output), React 18, TypeScript, CSS design tokens (`Newsreader`, `IBM Plex Sans`, `IBM Plex Mono`) |
 | **Backend** | Node.js 24 LTS (`.nvmrc`), Express 4, TypeScript, Zod validation, `bcryptjs`, `jsonwebtoken`, `helmet`, `express-rate-limit` |
-| **Database** | PostgreSQL 16 (`pg` connection pool, SQL migrations in `backend/src/db/schema.sql`, explicit row locking & check/partial unique constraints) |
-| **Document Storage** | Pluggable storage adapter (`local` HMAC-signed disk storage for local dev/CI; `@aws-sdk/client-s3` + presigned URLs for private S3-compatible buckets) |
+| **Database & File Storage** | PostgreSQL 16 (`pg` connection pool, idempotent SQL migrations in `backend/src/db/schema.sql`, explicit row locking, and `stored_files` `BYTEA` table for persistent PDF storage; optional local-disk fallback for dev) |
 | **Testing & CI** | Node test runner + Supertest (backend unit & PostgreSQL integration), Vitest + React Testing Library (frontend unit), Playwright (browser E2E), GitHub Actions |
 
 ---
@@ -68,14 +67,11 @@ flowchart LR
   Browser["Browser (Student / Recruiter / Admin)"]
   Vercel["Next.js Frontend (Vercel)\nApp Router + /api/* Same-Origin Rewrite"]
   API["Express API (Render)\nJWT + Refresh Rotation + CSRF + Zod"]
-  PG[("PostgreSQL 16\nRow-Locked Transactions & Audit Trail")]
-  S3[("Private Object Storage (S3 / R2)\nWrite-Once Staging -> Immutable PDFs")]
+  PG[("PostgreSQL 16\nRelational Data + stored_files BYTEA PDFs")]
 
   Browser -- "HTTPS (Same-Origin /api/* + httpOnly Cookie)" --> Vercel
   Vercel -- "Server-to-Server Proxy" --> API
-  API -- "Parameterized SQL / withTx()" --> PG
-  API -- "Presigned PUT / ETag-Pinned Copy / Signed GET" --> S3
-  Browser -. "Direct Presigned PDF Upload & Download" .-> S3
+  API -- "Parameterized SQL / withTx() / BYTEA" --> PG
 ```
 
 ### Database Schema (ER Diagram)
@@ -206,7 +202,7 @@ sequenceDiagram
 
 - **Authentication & session hygiene:** Short-lived JWT access tokens are kept in browser memory (never `localStorage`). Refresh tokens are stored in `httpOnly` cookies (`SameSite=Lax` with configurable `COOKIE_PATH=/api/auth` for the Vercel same-origin proxy), hashed with SHA-256 in PostgreSQL, and rotated atomically under `FOR UPDATE`. Refresh-token reuse revokes the entire token family in a committed write before returning `401`.
 - **CSRF & RBAC:** Cookie-authenticated endpoints (`/auth/refresh`, `/auth/logout`) validate parsed `Origin`/`Referer` headers strictly against `CORS_ORIGIN` (with a custom header fallback when neither is present in production). Resource ownership is verified server-side on every route.
-- **Private PDF upload pipeline:** Resumes, JD PDFs, and CGPA supporting documents use isolated prefixes (`staging/{resumes,jds,cgpa-docs}/*` -> `{resumes,jds,cgpa-docs}/*`). Uploads are write-once (`wx` locally; `If-None-Match: *` on S3), validated for `%PDF` magic bytes and 5 MB max size, and promoted via ETag-pinned copy (`CopySourceIfMatch`) to prevent overwrite races. Download URLs are short-lived and served with `Cache-Control: private, no-store`.
+- **Private PDF upload pipeline:** Resumes, JD PDFs, and CGPA supporting documents use isolated key prefixes (`staging/{resumes,jds,cgpa-docs}/*` -> `{resumes,jds,cgpa-docs}/*`) backed by PostgreSQL `BYTEA` (`stored_files`, never Base64). Staging writes are write-once (`409 Conflict` on reuse), validated for `%PDF` magic bytes and configurable `MAX_UPLOAD_MB` (default 4 MB to fit within Vercel's 4.5 MB proxy limit), and promoted atomically inside a transaction (`is_staged = false`). Ordinary listing/metadata queries never fetch binary payloads, abandoned staged rows are pruned automatically, and confirmed snapshots are immutable and served with `Cache-Control: private, no-store`.
 - **Transactional concurrency & locking:** Multi-step workflows coordinate through an acyclic row-locking order (`jobs` -> `student_profiles` -> `cgpa_change_requests`) to prevent deadlocks across concurrent applies, drive edits, resume confirmations, and CGPA approvals/withdrawals.
 - **Standardized error responses & structured logging:** Every error returns `{ error, code, details?, requestId }` with semantic HTTP codes (`400`, `401`, `403`, `404`, `409`, `413`, `415`, `429`, `500`, `503`), PostgreSQL SQLSTATE translation, `X-Request-Id` correlation, and strict secret/PII redaction. See [`docs/error-handling.md`](docs/error-handling.md).
 - **Documented design limitation:** Student self-registration (`POST /auth/register`) accepts initial academic values without university ERP integration; post-registration CGPA modifications require administrator approval through `/cgpa-requests`.
@@ -297,14 +293,13 @@ npm --prefix frontend run test:e2e
 ```
 
 **Verification scope:**
-- **GitHub Actions CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs all backend unit & integration tests against **PostgreSQL 16**, frontend Vitest tests, Next.js standalone production build, and the Playwright E2E suite on every push and pull request.
-- **S3 storage adapter** conditional uploads (`If-None-Match: *`) and ETag-pinned promotion (`CopySourceIfMatch`) are verified with mocked AWS SDK unit tests; live cloud bucket smoke testing happens upon cloud provisioning.
+- **GitHub Actions CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs all backend unit & integration tests (with `STORAGE_PROVIDER=postgres`), frontend Vitest tests, Next.js standalone production build, and the Playwright E2E suite against **PostgreSQL 16** on every push and pull request.
 
 ---
 
 ## Deployment
 
-See [`deploy/README.md`](deploy/README.md) for the complete **Vercel + Render + Managed PostgreSQL 16 + S3-compatible storage** deployment guide, same-origin `/api/*` proxy configuration, environment variables, production admin bootstrapping (`bootstrapAdmin.js`), and optional hosted demo sandbox safeguards. Optional AWS EC2/RDS/S3 templates live under [`deploy/aws/`](deploy/aws/DEPLOYMENT_AWS.md).
+See [`deploy/README.md`](deploy/README.md) for the complete **Vercel + Render + Managed PostgreSQL 16** deployment guide, same-origin `/api/*` proxy configuration, environment variables, and production admin bootstrapping (`bootstrapAdmin.js`).
 
 ---
 

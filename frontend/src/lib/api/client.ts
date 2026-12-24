@@ -1,6 +1,8 @@
 import type { AuthResponse, SessionUser } from '@/types/domain';
 
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
+export const MAX_UPLOAD_MB = Number(process.env.NEXT_PUBLIC_MAX_UPLOAD_MB ?? 4) || 4;
+export const MAX_PDF_BYTES = Math.round(MAX_UPLOAD_MB * 1024 * 1024);
 export const CSRF_HEADER_NAME = 'X-Requested-With';
 export const CSRF_HEADER_VALUE = 'OpportunityHub';
 

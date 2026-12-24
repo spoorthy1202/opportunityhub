@@ -33,7 +33,7 @@ jobs:
       NODE_ENV: test
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/opportunityhub_test
       DATABASE_SSL: disable
-      STORAGE_PROVIDER: local
+      STORAGE_PROVIDER: postgres
       JWT_ACCESS_SECRET: ci-access-secret-must-be-at-least-16-chars
       JWT_REFRESH_SECRET: ci-refresh-secret-must-be-at-least-16-chars
       UPLOAD_SIGNING_SECRET: ci-upload-secret-must-be-at-least-16-chars
@@ -107,8 +107,7 @@ jobs:
       NODE_ENV: test
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/opportunityhub_e2e
       DATABASE_SSL: disable
-      STORAGE_PROVIDER: local
-      UPLOAD_DIR: /tmp/oh-ci-uploads
+      STORAGE_PROVIDER: postgres
       JWT_ACCESS_SECRET: ci-access-secret-must-be-at-least-16-chars
       JWT_REFRESH_SECRET: ci-refresh-secret-must-be-at-least-16-chars
       UPLOAD_SIGNING_SECRET: ci-upload-secret-must-be-at-least-16-chars
@@ -134,7 +133,6 @@ jobs:
       - name: Migrate, seed, start servers & run all Playwright E2E specs
         run: |
           set -euo pipefail
-          mkdir -p "$UPLOAD_DIR"
           node backend/dist/db/migrate.js
           node backend/dist/db/seed.js
 

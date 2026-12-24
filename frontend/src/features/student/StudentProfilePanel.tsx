@@ -4,6 +4,8 @@ import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { AlertBanner, EmptyState, Modal, TableSkeleton } from '@/components/ui';
 import {
   ApiError,
+  MAX_PDF_BYTES,
+  MAX_UPLOAD_MB,
   getApiErrorMessage,
   listMyCgpaRequests,
   openCgpaSupportingDoc,
@@ -26,8 +28,6 @@ interface ProfileErrors {
   branch?: string;
   backlogs?: string;
 }
-
-const MAX_PDF_BYTES = 5 * 1024 * 1024;
 
 function validateProfile(values: { branch: string; backlogs: string }): ProfileErrors {
   const errs: ProfileErrors = {};
@@ -165,7 +165,7 @@ export function StudentProfilePanel({
       return;
     }
     if (file.size > MAX_PDF_BYTES) {
-      setError('Resume file size must be 5 MB or smaller.');
+      setError(`Resume file size must be ${MAX_UPLOAD_MB} MB or smaller.`);
       if (fileInputRef.current) fileInputRef.current.value = '';
       return;
     }
@@ -489,7 +489,7 @@ export function StudentProfilePanel({
           <h2 id="student-resume-heading" className="panel-title">
             Resume Document
           </h2>
-          <span className="muted">PDF only, max 5 MB</span>
+          <span className="muted">PDF only, max {MAX_UPLOAD_MB} MB</span>
         </div>
         <div className="panel-body stack" style={{ gap: 14 }}>
           <div className="row-between">

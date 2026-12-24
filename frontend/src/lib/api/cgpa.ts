@@ -7,9 +7,7 @@ import type {
   PaginationQuery,
   StudentCgpaRequest,
 } from '@/types/domain';
-import { ApiError, api, buildQueryString } from './client';
-
-const MAX_PDF_BYTES = 5 * 1024 * 1024;
+import { ApiError, MAX_PDF_BYTES, MAX_UPLOAD_MB, api, buildQueryString } from './client';
 
 export interface SubmitCgpaRequestPayload {
   requestedCgpa: number;
@@ -23,7 +21,12 @@ export async function uploadCgpaSupportingDoc(file: File): Promise<string> {
     throw new ApiError(400, 'Supporting academic document must be a PDF file.', undefined, 'INVALID_PDF');
   }
   if (file.size > MAX_PDF_BYTES) {
-    throw new ApiError(413, 'Supporting document must be 5 MB or smaller.', undefined, 'FILE_TOO_LARGE');
+    throw new ApiError(
+      413,
+      `Supporting document must be ${MAX_UPLOAD_MB} MB or smaller.`,
+      undefined,
+      'FILE_TOO_LARGE'
+    );
   }
 
   const { key, uploadUrl, headers } = await api<{
@@ -34,7 +37,10 @@ export async function uploadCgpaSupportingDoc(file: File): Promise<string> {
 
   const put = await fetch(uploadUrl, {
     method: 'PUT',
-    headers: headers ?? { 'Content-Type': 'application/pdf' },
+    headers: {
+      ...(headers ?? { 'Content-Type': 'application/pdf' }),
+      'X-Upload-Filename': file.name,
+    },
     body: file,
   });
   if (!put.ok) {
@@ -43,7 +49,9 @@ export async function uploadCgpaSupportingDoc(file: File): Promise<string> {
       put.status,
       body && typeof body.error === 'string'
         ? body.error
-        : 'Unable to upload supporting document.',
+        : put.status === 413
+          ? `Supporting document must be ${MAX_UPLOAD_MB} MB or smaller.`
+          : 'Unable to upload supporting document.',
       body?.details,
       body?.code
     );

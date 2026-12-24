@@ -10,7 +10,7 @@ import type {
   RolePreferencePayload,
   StudentJob,
 } from '@/types/domain';
-import { ApiError, api, buildQueryString } from './client';
+import { ApiError, MAX_PDF_BYTES, MAX_UPLOAD_MB, api, buildQueryString } from './client';
 
 export interface JobProfileInput {
   id?: string;
@@ -107,16 +107,21 @@ export function listJobApplicants(
 }
 
 /**
- * Signed JD PDF upload (recruiter or admin): requests a short-lived signed PUT URL
- * under `jds/<companyId>/<uuid>.pdf` and uploads the PDF directly. Returns `key`
- * to attach via `createJob` or `patchJob`.
+ * Backend-managed JD PDF upload (recruiter or admin): requests a short-lived signed PUT URL
+ * under `staging/jds/<companyId>/<uuid>.pdf` and uploads the PDF to backend storage. Returns
+ * `key` to attach via `createJob` or `patchJob`.
  */
 export async function uploadJobDescription(file: File, companyId?: string): Promise<string> {
   if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
-    throw new ApiError(400, 'Please select a PDF file for the job description.');
+    throw new ApiError(400, 'Please select a PDF file for the job description.', undefined, 'INVALID_PDF');
   }
-  if (file.size > 5 * 1024 * 1024) {
-    throw new ApiError(400, 'Job description PDF must be 5 MB or smaller.');
+  if (file.size > MAX_PDF_BYTES) {
+    throw new ApiError(
+      413,
+      `Job description PDF must be ${MAX_UPLOAD_MB} MB or smaller.`,
+      undefined,
+      'FILE_TOO_LARGE'
+    );
   }
 
   const { key, uploadUrl, headers } = await api<{
@@ -130,12 +135,21 @@ export async function uploadJobDescription(file: File, companyId?: string): Prom
 
   const put = await fetch(uploadUrl, {
     method: 'PUT',
-    headers: headers ?? { 'Content-Type': 'application/pdf' },
+    headers: {
+      ...(headers ?? { 'Content-Type': 'application/pdf' }),
+      'X-Upload-Filename': file.name,
+    },
     body: file,
   });
   if (!put.ok) {
-    const body = await put.json().catch(() => ({}));
-    throw new ApiError(put.status, body.error ?? 'Job description upload failed');
+    const body = await put.json().catch(() => null);
+    const msg =
+      body && typeof body.error === 'string'
+        ? body.error
+        : put.status === 413
+          ? `Job description PDF must be ${MAX_UPLOAD_MB} MB or smaller.`
+          : 'Job description upload failed';
+    throw new ApiError(put.status, msg, body?.details, body?.code);
   }
 
   return key;

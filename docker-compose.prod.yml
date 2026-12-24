@@ -1,7 +1,6 @@
 # Optional self-hosted production template (any Docker host with an external
-# PostgreSQL 16 database and S3-compatible object storage, e.g. Amazon RDS + S3).
-# This is an alternative to the planned Vercel + Render setup in deploy/README.md
-# and has not been deployed.
+# PostgreSQL 16 database). PostgreSQL stores both relational data and PDF binaries
+# (`STORAGE_PROVIDER=postgres`).
 # Supply all required secrets via a non-committed `.env.production` file or host env.
 # Does NOT run demo `seed.js` — initialize the first admin once with `dist/db/bootstrapAdmin.js`.
 
@@ -14,18 +13,18 @@ services:
       NODE_ENV: production
       PORT: 4000
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
-      DATABASE_SSL: ${DATABASE_SSL:-verify-full}
+      DATABASE_SSL: ${DATABASE_SSL:-require}
       DATABASE_SSL_CA_PATH: ${DATABASE_SSL_CA_PATH:-}
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?JWT_ACCESS_SECRET is required}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET is required}
-      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-s3}
+      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-postgres}
       UPLOAD_SIGNING_SECRET: ${UPLOAD_SIGNING_SECRET:?UPLOAD_SIGNING_SECRET is required}
-      AWS_REGION: ${AWS_REGION:-}
-      S3_BUCKET: ${S3_BUCKET:-}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-4}
       PUBLIC_API_URL: ${PUBLIC_API_URL:?PUBLIC_API_URL is required}
       CORS_ORIGIN: ${CORS_ORIGIN:?CORS_ORIGIN is required}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
       COOKIE_SAME_SITE: ${COOKIE_SAME_SITE:-lax}
+      COOKIE_PATH: ${COOKIE_PATH:-/auth}
       TRUST_PROXY: ${TRUST_PROXY:-1}
       LOGIN_RATE_LIMIT_MAX: ${LOGIN_RATE_LIMIT_MAX:-10}
       LOGIN_RATE_LIMIT_WINDOW_MS: ${LOGIN_RATE_LIMIT_WINDOW_MS:-900000}

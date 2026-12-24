@@ -275,13 +275,13 @@ export async function runDemoSeed(opts: RunDemoSeedOptions = {}) {
     };
   });
 
-  // 8. Materialize compact synthetic PDFs into local storage directory idempotently
+  // 8. Materialize compact synthetic PDFs into configured storage (PostgreSQL BYTEA or local) idempotently
   const studentById = new Map(dataset.students.map((s) => [s.id, s]));
   let pdfCount = 0;
 
   for (const s of dataset.students) {
     if (!s.resumeKey) continue;
-    ensureDemoPdfFile(
+    await ensureDemoPdfFile(
       s.resumeKey,
       generateResumePdf({
         name: s.name,
@@ -297,7 +297,7 @@ export async function runDemoSeed(opts: RunDemoSeedOptions = {}) {
 
   for (const d of dataset.drives) {
     if (!d.jdKey) continue;
-    ensureDemoPdfFile(
+    await ensureDemoPdfFile(
       d.jdKey,
       generateJdPdf({
         companyName: d.companyName,
@@ -318,7 +318,7 @@ export async function runDemoSeed(opts: RunDemoSeedOptions = {}) {
     if (!req.documentKey) continue;
     const stu = studentById.get(req.studentId);
     if (!stu) continue;
-    ensureDemoPdfFile(
+    await ensureDemoPdfFile(
       req.documentKey,
       generateCgpaSupportingPdf({
         studentName: stu.name,

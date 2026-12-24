@@ -1,13 +1,12 @@
-# Render Blueprint for the OpportunityHub API and its PostgreSQL database.
+# Render Blueprint for the OpportunityHub API and its PostgreSQL 16 database.
 # The Next.js frontend is deployed separately on Vercel (see deploy/README.md).
+# PostgreSQL is the sole persistent storage system (structured data + PDF BYTEA files).
 #
-# Nothing in this file has been deployed yet. Values marked `sync: false` are
-# entered in the Render dashboard when the Blueprint is created and are never
-# committed to the repository.
+# Values marked `sync: false` are entered in the Render dashboard and are never committed.
 
 databases:
   - name: opportunityhub-db
-    plan: free # Render's free PostgreSQL tier is time-limited; use a paid plan or an external provider for anything long-lived
+    plan: free # Render's free PostgreSQL tier is time-limited; use a paid plan or managed PG for long-lived production
     databaseName: opportunityhub
     user: opportunityhub
     postgresMajorVersion: "16"
@@ -19,11 +18,11 @@ services:
     plan: free
     rootDir: backend
     buildCommand: npm ci --include=dev && npm run build
-    # 1. Apply the idempotent schema.
+    # 1. Apply the idempotent schema (including `stored_files` BYTEA table).
     # 2. Create the initial admin only when BOOTSTRAP_ADMIN_EMAIL is set. The script
     #    never overwrites an existing account, so it is safe on every restart; remove
     #    the BOOTSTRAP_ADMIN_* variables after the first successful deploy.
-    # 3. Start the API. The demo seed is intentionally NOT run in production.
+    # 3. Start the API. Demo seeding is intentionally NOT run in production.
     startCommand: >-
       node dist/db/migrate.js &&
       if [ -n "$BOOTSTRAP_ADMIN_EMAIL" ]; then node dist/db/bootstrapAdmin.js; fi &&
@@ -40,6 +39,8 @@ services:
         fromDatabase:
           name: opportunityhub-db
           property: connectionString
+      - key: DATABASE_SSL
+        value: require
       - key: JWT_ACCESS_SECRET
         generateValue: true
       - key: JWT_REFRESH_SECRET
@@ -52,10 +53,8 @@ services:
       - key: CORS_ORIGIN
         sync: false
 
-      # Refresh-token cookie. Using the recommended Vercel same-origin proxy
-      # (/api/* -> Render backend), cookies stay first-party (`SameSite=lax`)
-      # under Path=/api/auth without cross-site third-party cookie blocking.
-      # See deploy/README.md for exact Vercel env var pairing.
+      # Refresh-token cookie. Using the Vercel same-origin proxy (/api/* -> Render backend),
+      # cookies stay first-party (`SameSite=lax`) under Path=/api/auth.
       - key: COOKIE_SECURE
         value: "true"
       - key: COOKIE_SAME_SITE
@@ -63,22 +62,17 @@ services:
       - key: COOKIE_PATH
         value: /api/auth
 
-      # Render's filesystem is ephemeral, so resumes and JD PDFs must go to an
-      # object store that supports conditional writes (see deploy/README.md).
+      # Persistent PDF storage backed by PostgreSQL BYTEA (`stored_files` table).
+      # PUBLIC_API_URL=/api routes signed upload/download URLs same-origin through Vercel,
+      # and MAX_UPLOAD_MB=4 stays safely under Vercel's 4.5 MB proxy payload limit.
       - key: STORAGE_PROVIDER
-        value: s3
-      - key: AWS_REGION
-        sync: false
-      - key: S3_BUCKET
-        sync: false
-      - key: S3_ENDPOINT
-        sync: false # leave empty for AWS S3; set for an S3-compatible provider
-      - key: AWS_ACCESS_KEY_ID
-        sync: false
-      - key: AWS_SECRET_ACCESS_KEY
-        sync: false
+        value: postgres
+      - key: PUBLIC_API_URL
+        value: /api
+      - key: MAX_UPLOAD_MB
+        value: "4"
 
-      # One-off initial admin (entered in the dashboard, never committed).
+      # One-off initial admin (entered in the Render dashboard, never committed).
       - key: BOOTSTRAP_ADMIN_NAME
         sync: false
       - key: BOOTSTRAP_ADMIN_EMAIL

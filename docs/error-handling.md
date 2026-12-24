@@ -39,7 +39,7 @@ When request validation fails (`400 VALIDATION_ERROR`, `400 CGPA_DIRECT_UPDATE_F
 | `403 Forbidden` | Authenticated caller lacks role or resource ownership (e.g. cross-company access, recruiter accessing private CGPA documents, untrusted CSRF `Origin`/`Referer`) |
 | `404 Not Found` | Unknown route, missing resource, or missing document/snapshot |
 | `409 Conflict` | Duplicate email, duplicate application, duplicate pending CGPA request, concurrent resolution conflict, stale CGPA baseline, upload URL reuse, or post-application drive edit lock |
-| `413 Payload Too Large` | PDF upload exceeds 5 MB limit |
+| `413 Payload Too Large` | PDF upload exceeds configured `MAX_UPLOAD_MB` limit (default 4 MB) |
 | `415 Unsupported Media Type` | Upload `Content-Type` is not `application/pdf` |
 | `429 Too Many Requests` | Auth or upload-signing rate limit exceeded (`express-rate-limit`) |
 | `500 Internal Server Error` | Unhandled server error (sanitized generic message in client response) |
@@ -66,11 +66,10 @@ When request validation fails (`400 VALIDATION_ERROR`, `400 CGPA_DIRECT_UPDATE_F
 | `CGPA_REQUEST_ALREADY_PENDING` | `409` | Student already has an active pending CGPA request |
 | `CGPA_REQUEST_ALREADY_RESOLVED` | `409` | Concurrent approve/reject/withdraw raced against an already-resolved CGPA request |
 | `CGPA_REQUEST_STALE` | `409` | Student's verified CGPA changed after the request was submitted |
-| `FILE_TOO_LARGE` | `413` | Uploaded file exceeds 5 MB |
+| `FILE_TOO_LARGE` | `413` | Uploaded file exceeds configured `MAX_UPLOAD_MB` limit (default 4 MB) |
 | `UNSUPPORTED_MEDIA_TYPE` | `415` | Non-PDF `Content-Type` sent to upload endpoint |
 | `RATE_LIMITED` | `429` | Rate limiter triggered on `/auth/login`, `/auth/register`, or `/uploads/*/sign` |
 | `INTERNAL_ERROR` | `500` | Unexpected unhandled exception |
-| `STORAGE_UNAVAILABLE` | `503` | S3/object storage request failed unexpectedly |
 | `DATABASE_UNAVAILABLE` | `503` | PostgreSQL connection or pool failure |
 
 ## PostgreSQL Error Translation

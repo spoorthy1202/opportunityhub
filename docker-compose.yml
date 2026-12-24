@@ -28,17 +28,15 @@ services:
       DATABASE_SSL: disable
       JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-local-dev-access-secret-change-me}
       JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-local-dev-refresh-secret-change-me}
-      STORAGE_PROVIDER: local
+      STORAGE_PROVIDER: postgres
       UPLOAD_SIGNING_SECRET: ${UPLOAD_SIGNING_SECRET:-local-dev-upload-secret-change-me}
-      UPLOAD_DIR: /app/uploads
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-4}
       PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:4000}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
       COOKIE_SECURE: "false"
       COOKIE_SAME_SITE: lax
     ports:
       - "4000:4000"
-    volumes:
-      - uploads:/app/uploads
     command: >
       sh -c "node dist/db/migrate.js && node dist/db/seed.js && node dist/server.js"
     healthcheck:
@@ -62,4 +60,3 @@ services:
 
 volumes:
   pgdata:
-  uploads:

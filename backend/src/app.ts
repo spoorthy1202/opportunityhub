@@ -44,7 +44,13 @@ export function createApp(opts: AppOptions = {}) {
     cors({
       origin: env.CORS_ORIGIN,
       credentials: true,
-      allowedHeaders: ['Content-Type', 'Authorization', CSRF_HEADER_NAME, 'X-Request-Id'],
+      allowedHeaders: [
+        'Content-Type',
+        'Authorization',
+        CSRF_HEADER_NAME,
+        'X-Request-Id',
+        'X-Upload-Filename',
+      ],
       exposedHeaders: ['X-Request-Id'],
     })
   );

@@ -1,7 +1,5 @@
 import express, { Router } from 'express';
-import fs from 'fs';
 import { z } from 'zod';
-import { env } from '../config/env';
 import { queryOne, withTx } from '../db/pool';
 import { authenticate, currentUser, requireRole } from '../middleware/auth';
 import { AuthRateLimitOptions, createUploadSignRateLimiter } from '../middleware/rateLimit';
@@ -20,8 +18,7 @@ import {
   confirmedFileExists,
   createSignedDownloadUrl,
   createSignedUpload,
-  downloadFilenameForKey,
-  filePathFor,
+  getMaxPdfBytes,
   isConfirmedResumeKey,
   isStagedResumeKey,
   newResumeKey,
@@ -29,6 +26,8 @@ import {
   newStagedJdKey,
   newStagedResumeKey,
   promoteStagedPdf,
+  pruneExpiredStagedFiles,
+  readConfirmedFile,
   saveStagedFileOnce,
   verifySignature,
 } from '../services/storage';
@@ -36,14 +35,16 @@ import {
 export function createUploadRouter(rateLimitOpts?: AuthRateLimitOptions) {
   const router = Router();
   const signLimiter = createUploadSignRateLimiter(rateLimitOpts);
+  const maxBytes = getMaxPdfBytes();
 
-  /* ---- Step 1a (student): ask for a short-lived signed PUT URL to a staging resume key ---- */
+  /* ---- Step 1a (student): request a short-lived signed PUT URL to a staging resume key ---- */
   router.post(
     '/resume/sign',
     authenticate,
     requireRole('student'),
     signLimiter,
     asyncHandler(async (req, res) => {
+      void pruneExpiredStagedFiles().catch(() => {});
       const key = newStagedResumeKey(currentUser(req).id);
       const { uploadUrl, headers } = await createSignedUpload(key, 300);
       res.json({
@@ -51,12 +52,13 @@ export function createUploadRouter(rateLimitOpts?: AuthRateLimitOptions) {
         uploadUrl,
         method: 'PUT',
         contentType: 'application/pdf',
+        maxBytes,
         headers,
       });
     })
   );
 
-  /* ---- Step 1b (recruiter/admin): ask for a short-lived signed PUT URL for a JD PDF ---- */
+  /* ---- Step 1b (recruiter/admin): request a short-lived signed PUT URL for a JD PDF ---- */
   router.post(
     '/jd/sign',
     authenticate,
@@ -75,6 +77,7 @@ export function createUploadRouter(rateLimitOpts?: AuthRateLimitOptions) {
       }
       if (!companyId) throw forbidden('A company is required to upload a job description');
 
+      void pruneExpiredStagedFiles().catch(() => {});
       const key = newStagedJdKey(companyId);
       const { uploadUrl, headers } = await createSignedUpload(key, 300);
       res.json({
@@ -82,18 +85,20 @@ export function createUploadRouter(rateLimitOpts?: AuthRateLimitOptions) {
         uploadUrl,
         method: 'PUT',
         contentType: 'application/pdf',
+        maxBytes,
         headers,
       });
     })
   );
 
-  /* ---- Step 1c (student): ask for a short-lived signed PUT URL for a CGPA supporting PDF ---- */
+  /* ---- Step 1c (student): request a short-lived signed PUT URL for a CGPA supporting PDF ---- */
   router.post(
     '/cgpa-doc/sign',
     authenticate,
     requireRole('student'),
     signLimiter,
     asyncHandler(async (req, res) => {
+      void pruneExpiredStagedFiles().catch(() => {});
       const key = newStagedCgpaDocKey(currentUser(req).id);
       const { uploadUrl, headers } = await createSignedUpload(key, 300);
       res.json({
@@ -101,47 +106,46 @@ export function createUploadRouter(rateLimitOpts?: AuthRateLimitOptions) {
         uploadUrl,
         method: 'PUT',
         contentType: 'application/pdf',
+        maxBytes,
         headers,
       });
     })
   );
 
-  /* ---- Step 2 (local provider only): PUT the PDF straight to the signed staging URL.
-          Write-once (`wx`) prevents reusing an upload URL to overwrite an existing upload.
-          When STORAGE_PROVIDER=s3, browsers upload directly to S3 and these routes are not mounted. ---- */
-  if (env.STORAGE_PROVIDER === 'local') {
-    router.put(
-      '/local',
-      (req, _res, next) => {
-        if (!req.is('application/pdf')) {
-          return next(unsupportedMediaType('Only application/pdf uploads are supported'));
-        }
-        next();
-      },
-      express.raw({ type: 'application/pdf', limit: '5mb' }),
-      asyncHandler(async (req, res) => {
-        const key = String(req.query.key ?? '');
-        const expires = Number(req.query.expires);
-        const sig = String(req.query.sig ?? '');
-        assertValidStagingKey(key);
-        if (!verifySignature('PUT', key, expires, sig)) {
-          throw forbidden('Invalid or expired upload URL');
-        }
-        if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
-          throw badRequest('Send the PDF as the request body', undefined, 'INVALID_PDF');
-        }
-        if (req.body.subarray(0, 4).toString() !== '%PDF') {
-          throw badRequest('File is not a valid PDF', undefined, 'INVALID_PDF');
-        }
-        saveStagedFileOnce(key, req.body);
-        res.status(200).json({ ok: true });
-      })
-    );
-  }
+  /* ---- Step 2 (backend-managed storage: PostgreSQL BYTEA or local disk):
+          PUT the raw PDF bytes to the signed staging URL. Write-once staging prevents
+          reusing a signed URL to overwrite an existing upload (`409 Conflict`). ---- */
+  router.put(
+    '/file',
+    (req, _res, next) => {
+      if (!req.is('application/pdf')) {
+        return next(unsupportedMediaType('Only application/pdf uploads are supported'));
+      }
+      next();
+    },
+    express.raw({ type: 'application/pdf', limit: maxBytes }),
+    asyncHandler(async (req, res) => {
+      const key = String(req.query.key ?? '');
+      const expires = Number(req.query.expires);
+      const sig = String(req.query.sig ?? '');
+      assertValidStagingKey(key);
+      if (!verifySignature('PUT', key, expires, sig)) {
+        throw forbidden('Invalid or expired upload URL');
+      }
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        throw badRequest('Send the PDF as the request body', undefined, 'INVALID_PDF');
+      }
+      if (req.body.subarray(0, 4).toString('utf8') !== '%PDF') {
+        throw badRequest('File is not a valid PDF', undefined, 'INVALID_PDF');
+      }
+      await saveStagedFileOnce(key, req.body, req.get('x-upload-filename'));
+      res.status(200).json({ ok: true });
+    })
+  );
 
   /* ---- Step 3 (student): verify & atomically promote staged PDF to an immutable confirmed key,
           then link it to student_profiles under FOR UPDATE. Superseded confirmed PDFs are retained
-          conservatively so in-flight signed URLs and historical snapshots never break. ---- */
+          so in-flight signed URLs and historical application snapshots never break. ---- */
   router.post(
     '/resume/confirm',
     authenticate,
@@ -308,28 +312,25 @@ export function createUploadRouter(rateLimitOpts?: AuthRateLimitOptions) {
     })
   );
 
-  if (env.STORAGE_PROVIDER === 'local') {
-    router.get(
-      '/local',
-      asyncHandler(async (req, res, next) => {
-        const key = String(req.query.key ?? '');
-        assertValidConfirmedKey(key);
-        if (!verifySignature('GET', key, Number(req.query.expires), String(req.query.sig ?? ''))) {
-          throw forbidden('Invalid or expired download URL');
-        }
-        const p = filePathFor(key);
-        if (!fs.existsSync(p)) throw notFound('File not found');
-        const filename = downloadFilenameForKey(key);
-        res.setHeader('Content-Type', 'application/pdf');
-        res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
-        res.setHeader('Cache-Control', 'private, no-store');
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        const stream = fs.createReadStream(p);
-        stream.on('error', next);
-        stream.pipe(res);
-      })
-    );
-  }
+  /* ---- Signed binary retrieval (PostgreSQL BYTEA or local disk) ---- */
+  router.get(
+    '/file',
+    asyncHandler(async (req, res) => {
+      const key = String(req.query.key ?? '');
+      assertValidConfirmedKey(key);
+      if (!verifySignature('GET', key, Number(req.query.expires), String(req.query.sig ?? ''))) {
+        throw forbidden('Invalid or expired download URL');
+      }
+      const file = await readConfirmedFile(key);
+      if (!file) throw notFound('File not found');
+      res.setHeader('Content-Type', file.mimeType);
+      res.setHeader('Content-Disposition', `inline; filename="${file.filename}"`);
+      res.setHeader('Content-Length', String(file.sizeBytes));
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.status(200).send(file.content);
+    })
+  );
 
   return router;
 }

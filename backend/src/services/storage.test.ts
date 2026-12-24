@@ -1,13 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'crypto';
-import {
-  CopyObjectCommand,
-  DeleteObjectCommand,
-  GetObjectCommand,
-  HeadObjectCommand,
-  PutObjectCommand,
-} from '@aws-sdk/client-s3';
 import { HttpError } from '../utils/errors';
 
 process.env.DATABASE_URL ??= 'postgres://postgres:postgres@localhost:5432/opportunityhub_test';
@@ -100,11 +93,12 @@ test('key validators enforce strict staging vs confirmed and resume vs JD vs cgp
   }
 });
 
-test('local signed URLs verify method, key, expiry, and signature', async () => {
+test('signed URLs verify method, key, expiry, and HMAC signature', async () => {
   const { createSignedUrl, newStagedResumeKey, verifySignature } = await import('./storage');
 
   const key = newStagedResumeKey(crypto.randomUUID());
-  const signed = new URL(createSignedUrl('PUT', key, 120));
+  const signed = new URL(createSignedUrl('PUT', key, 120), 'http://localhost:4000');
+  assert.equal(signed.pathname.endsWith('/uploads/file'), true);
   const expires = Number(signed.searchParams.get('expires'));
   const sig = String(signed.searchParams.get('sig'));
 
@@ -115,157 +109,37 @@ test('local signed URLs verify method, key, expiry, and signature', async () => 
   assert.equal(verifySignature('PUT', key, expires, '0'.repeat(sig.length)), false);
 });
 
-test('[MOCKED S3] presigned PUT uses IfNoneMatch:* on staging keys only and presigned GET sets inline PDF headers', async () => {
-  const { createS3Adapter, newJdKey, newResumeKey, newStagedResumeKey } = await import('./storage');
+test('validatePdfBuffer and sanitizePdfFilename enforce magic bytes, configurable size cap, and safe filenames', async () => {
+  const { newResumeKey, sanitizePdfFilename, validatePdfBuffer } = await import('./storage');
 
-  const presignedCommands: Array<{ cmd: unknown; expiresIn: number }> = [];
-  const adapter = createS3Adapter({
-    bucket: 'test-oh-bucket',
-    client: { send: async () => ({}) },
-    presign: async (_client, cmd, opts) => {
-      presignedCommands.push({ cmd, expiresIn: opts.expiresIn });
-      return 'https://s3.mock.local/presigned';
-    },
-  });
+  assert.doesNotThrow(() => validatePdfBuffer(Buffer.from('%PDF-1.4\n%valid'), 1024));
 
-  const userId = crypto.randomUUID();
-  const staged = newStagedResumeKey(userId);
-  const putRes = await adapter.createSignedUpload(staged, 300);
-  assert.equal(putRes.uploadUrl, 'https://s3.mock.local/presigned');
-  assert.deepEqual(putRes.headers, {
-    'Content-Type': 'application/pdf',
-    'If-None-Match': '*',
-  });
-  const putCmd = presignedCommands[0].cmd as PutObjectCommand;
-  assert.ok(putCmd instanceof PutObjectCommand);
-  assert.equal(putCmd.input.Bucket, 'test-oh-bucket');
-  assert.equal(putCmd.input.Key, staged);
-  assert.equal(putCmd.input.IfNoneMatch, '*');
-
-  // Confirmed keys MUST NOT be presigned for PUT
-  await assert.rejects(
-    () => adapter.createSignedUpload(newResumeKey(userId), 300),
-    (err) => err instanceof HttpError && err.status === 400
-  );
-
-  // Confirmed JD GET sets job-description.pdf & no-store headers
-  const jdKey = newJdKey(crypto.randomUUID());
-  await adapter.createSignedDownloadUrl(jdKey, 120);
-  const getCmd = presignedCommands[1].cmd as GetObjectCommand;
-  assert.ok(getCmd instanceof GetObjectCommand);
-  assert.equal(getCmd.input.ResponseContentDisposition, 'inline; filename="job-description.pdf"');
-  assert.equal(getCmd.input.ResponseCacheControl, 'private, no-store');
-});
-
-test('[MOCKED S3] promoteStagedPdf pins ETag across Head -> Range Get -> Copy and rejects 412 race, >5MB, and non-PDF', async () => {
-  const { MAX_PDF_BYTES, createS3Adapter, newResumeKey, newStagedResumeKey } = await import('./storage');
-
-  const userId = crypto.randomUUID();
-  const staged = newStagedResumeKey(userId);
-  const target = newResumeKey(userId);
-
-  // 1. Happy path: HeadObject -> GetObject(Range + IfMatch) -> CopyObject(CopySourceIfMatch) -> DeleteObject(staging)
-  const sent: unknown[] = [];
-  const okAdapter = createS3Adapter({
-    bucket: 'test-oh-bucket',
-    client: {
-      send: async (cmd: unknown) => {
-        sent.push(cmd);
-        if (cmd instanceof HeadObjectCommand) return { ContentLength: 1024, ETag: '"etag-v1"' };
-        if (cmd instanceof GetObjectCommand) return { Body: Buffer.from('%PDF') };
-        return {};
-      },
-    },
-    presign: async () => 'https://s3.mock.local/unused',
-  });
-
-  const promoted = await okAdapter.promoteStagedPdf(staged, target);
-  assert.equal(promoted, target);
-  assert.ok(sent[0] instanceof HeadObjectCommand);
-  assert.ok(sent[1] instanceof GetObjectCommand);
-  assert.equal((sent[1] as GetObjectCommand).input.Range, 'bytes=0-3');
-  assert.equal((sent[1] as GetObjectCommand).input.IfMatch, '"etag-v1"');
-  assert.ok(sent[2] instanceof CopyObjectCommand);
-  assert.equal((sent[2] as CopyObjectCommand).input.CopySourceIfMatch, '"etag-v1"');
-  assert.equal((sent[2] as CopyObjectCommand).input.Key, target);
-  assert.ok(sent[3] instanceof DeleteObjectCommand);
-  assert.equal((sent[3] as DeleteObjectCommand).input.Key, staged);
-
-  // 2. Concurrent overwrite race during CopyObject -> S3 412 PreconditionFailed maps to 409 Conflict
-  const raceAdapter = createS3Adapter({
-    bucket: 'test-oh-bucket',
-    client: {
-      send: async (cmd: unknown) => {
-        if (cmd instanceof HeadObjectCommand) return { ContentLength: 1024, ETag: '"etag-v1"' };
-        if (cmd instanceof GetObjectCommand) return { Body: Buffer.from('%PDF') };
-        if (cmd instanceof CopyObjectCommand) {
-          const err: any = new Error('PreconditionFailed');
-          err.name = 'PreconditionFailed';
-          err.$metadata = { httpStatusCode: 412 };
-          throw err;
-        }
-        return {};
-      },
-    },
-    presign: async () => 'https://s3.mock.local/unused',
-  });
-  await assert.rejects(
-    () => raceAdapter.promoteStagedPdf(staged, target),
-    (err) => err instanceof HttpError && err.status === 409
-  );
-
-  // 3. Oversized file (> 5 MB) rejected with 413 FILE_TOO_LARGE
-  const bigAdapter = createS3Adapter({
-    bucket: 'test-oh-bucket',
-    client: {
-      send: async (cmd: unknown) => {
-        if (cmd instanceof HeadObjectCommand) return { ContentLength: MAX_PDF_BYTES + 1, ETag: '"etag-big"' };
-        return {};
-      },
-    },
-    presign: async () => 'https://s3.mock.local/unused',
-  });
-  await assert.rejects(
-    () => bigAdapter.promoteStagedPdf(staged, target),
-    (err) => err instanceof HttpError && err.status === 413 && err.code === 'FILE_TOO_LARGE'
-  );
-
-  // 4. Non-PDF magic bytes rejected with 400 INVALID_PDF
-  const badMagicAdapter = createS3Adapter({
-    bucket: 'test-oh-bucket',
-    client: {
-      send: async (cmd: unknown) => {
-        if (cmd instanceof HeadObjectCommand) return { ContentLength: 200, ETag: '"etag-html"' };
-        if (cmd instanceof GetObjectCommand) return { Body: Buffer.from('<htm') };
-        return {};
-      },
-    },
-    presign: async () => 'https://s3.mock.local/unused',
-  });
-  await assert.rejects(
-    () => badMagicAdapter.promoteStagedPdf(staged, target),
+  // Empty buffer -> 400 INVALID_PDF
+  assert.throws(
+    () => validatePdfBuffer(Buffer.alloc(0), 1024),
     (err) => err instanceof HttpError && err.status === 400 && err.code === 'INVALID_PDF'
   );
 
-  // 5. Unexpected S3 outage maps to 503 STORAGE_UNAVAILABLE
-  const outageAdapter = createS3Adapter({
-    bucket: 'test-oh-bucket',
-    client: {
-      send: async () => {
-        const err: any = new Error('NetworkingError');
-        err.$metadata = { httpStatusCode: 503 };
-        throw err;
-      },
-    },
-    presign: async () => 'https://s3.mock.local/unused',
-  });
-  await assert.rejects(
-    () => outageAdapter.promoteStagedPdf(staged, target),
-    (err) => err instanceof HttpError && err.status === 503 && err.code === 'STORAGE_UNAVAILABLE'
+  // Oversized buffer -> 413 FILE_TOO_LARGE
+  assert.throws(
+    () => validatePdfBuffer(Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(2048)]), 1024),
+    (err) => err instanceof HttpError && err.status === 413 && err.code === 'FILE_TOO_LARGE'
   );
+
+  // Non-PDF magic bytes -> 400 INVALID_PDF
+  assert.throws(
+    () => validatePdfBuffer(Buffer.from('<html>not pdf</html>'), 1024),
+    (err) => err instanceof HttpError && err.status === 400 && err.code === 'INVALID_PDF'
+  );
+
+  // Filename sanitization strips path traversal & unsafe characters
+  const key = newResumeKey(crypto.randomUUID());
+  assert.equal(sanitizePdfFilename('../../Asha Resume (2026).pdf', key), 'Asha_Resume__2026_.pdf');
+  assert.equal(sanitizePdfFilename('   ', key), 'resume.pdf');
+  assert.equal(sanitizePdfFilename('grades', key), 'grades.pdf');
 });
 
-test('parseEnv enforces S3 config, SameSite=none + Secure invariant, and buildPgSslConfig modes', async () => {
+test('parseEnv defaults to postgres storage, validates MAX_UPLOAD_MB, COOKIE_PATH, SameSite=none, and buildPgSslConfig', async () => {
   const { parseEnv } = await import('../config/env');
   const { buildPgSslConfig } = await import('../db/pool');
 
@@ -276,17 +150,27 @@ test('parseEnv enforces S3 config, SameSite=none + Secure invariant, and buildPg
     UPLOAD_SIGNING_SECRET: '0123456789abcdef',
   };
 
-  // S3 requires AWS_REGION and S3_BUCKET
-  assert.throws(() => parseEnv({ ...base, STORAGE_PROVIDER: 's3' }));
-  const s3Cfg = parseEnv({
+  // Defaults to postgres storage and 4 MB upload cap (safe under Vercel's 4.5 MB proxy limit)
+  const defaults = parseEnv(base);
+  assert.equal(defaults.STORAGE_PROVIDER, 'postgres');
+  assert.equal(defaults.MAX_UPLOAD_MB, 4);
+  assert.equal(defaults.COOKIE_PATH, '/auth');
+
+  // Supports relative Vercel proxy PUBLIC_API_URL=/api & custom COOKIE_PATH=/api/auth
+  const proxied = parseEnv({
     ...base,
-    STORAGE_PROVIDER: 's3',
-    AWS_REGION: 'ap-south-1',
-    S3_BUCKET: 'oh-prod-pdfs',
-    DATABASE_SSL: 'verify-full',
+    STORAGE_PROVIDER: 'postgres',
+    PUBLIC_API_URL: '/api',
+    COOKIE_PATH: '/api/auth',
+    MAX_UPLOAD_MB: '4',
   });
-  assert.equal(s3Cfg.STORAGE_PROVIDER, 's3');
-  assert.equal(s3Cfg.S3_BUCKET, 'oh-prod-pdfs');
+  assert.equal(proxied.PUBLIC_API_URL, '/api');
+  assert.equal(proxied.COOKIE_PATH, '/api/auth');
+
+  // Rejects unsupported 's3' provider and out-of-range MAX_UPLOAD_MB
+  assert.throws(() => parseEnv({ ...base, STORAGE_PROVIDER: 's3' }));
+  assert.throws(() => parseEnv({ ...base, MAX_UPLOAD_MB: '0' }));
+  assert.throws(() => parseEnv({ ...base, MAX_UPLOAD_MB: '25' }));
 
   // SameSite=none with COOKIE_SECURE=false rejected
   assert.throws(() => parseEnv({ ...base, COOKIE_SAME_SITE: 'none', COOKIE_SECURE: 'false' }));

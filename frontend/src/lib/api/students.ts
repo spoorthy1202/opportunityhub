@@ -1,5 +1,5 @@
 import type { StudentProfile } from '@/types/domain';
-import { ApiError, api, buildQueryString } from './client';
+import { ApiError, MAX_PDF_BYTES, MAX_UPLOAD_MB, api, buildQueryString } from './client';
 
 export interface UpdateProfilePayload {
   branch: string;
@@ -14,9 +14,14 @@ export function updateStudentProfile(payload: UpdateProfilePayload): Promise<{ o
   return api<{ ok: true }>('/students/me', { method: 'PUT', json: payload });
 }
 
-/** Resume upload via signed URL: sign -> PUT straight to storage -> confirm. */
+/** Backend-managed PDF upload: sign -> PUT to backend storage -> confirm. */
 export async function uploadResume(file: File): Promise<void> {
-  if (file.type !== 'application/pdf') throw new ApiError(400, 'Resume must be a PDF');
+  if (file.type !== 'application/pdf') {
+    throw new ApiError(400, 'Resume must be a PDF', undefined, 'INVALID_PDF');
+  }
+  if (file.size > MAX_PDF_BYTES) {
+    throw new ApiError(413, `Resume file size must be ${MAX_UPLOAD_MB} MB or smaller.`, undefined, 'FILE_TOO_LARGE');
+  }
   const { key, uploadUrl, headers } = await api<{
     key: string;
     uploadUrl: string;
@@ -26,11 +31,21 @@ export async function uploadResume(file: File): Promise<void> {
   });
   const put = await fetch(uploadUrl, {
     method: 'PUT',
-    headers: headers ?? { 'Content-Type': 'application/pdf' },
+    headers: {
+      ...(headers ?? { 'Content-Type': 'application/pdf' }),
+      'X-Upload-Filename': file.name,
+    },
     body: file,
   });
   if (!put.ok) {
-    throw new ApiError(put.status, (await put.json().catch(() => ({}))).error ?? 'Upload failed');
+    const body = await put.json().catch(() => null);
+    const msg =
+      body && typeof body.error === 'string'
+        ? body.error
+        : put.status === 413
+          ? `Resume file size must be ${MAX_UPLOAD_MB} MB or smaller.`
+          : 'Upload failed';
+    throw new ApiError(put.status, msg, body?.details, body?.code);
   }
   await api('/uploads/resume/confirm', { method: 'POST', json: { key } });
 }

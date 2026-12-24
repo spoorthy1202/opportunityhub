@@ -2,7 +2,7 @@
 
 import { ChangeEvent, FormEvent, useEffect, useState } from 'react';
 import { AlertBanner, Modal } from '@/components/ui';
-import { ApiError, createJob, patchJob, uploadJobDescription } from '@/lib/api';
+import { ApiError, MAX_UPLOAD_MB, createJob, patchJob, uploadJobDescription } from '@/lib/api';
 import {
   isoToLocalDateTimeInput,
   localDateTimeInputToIso,
@@ -482,7 +482,7 @@ export function RecruiterRoleFormModal({
 
           <div className="row-between" style={{ gap: 10, flexWrap: 'wrap' }}>
             <label style={{ flex: 1, minWidth: 220 }}>
-              Optional JD PDF (max 5 MB)
+              Optional JD PDF (max {MAX_UPLOAD_MB} MB)
               <input
                 type="file"
                 accept="application/pdf,.pdf"

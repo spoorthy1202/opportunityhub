@@ -4,6 +4,8 @@ import { FormEvent, useEffect, useRef, useState } from 'react';
 import { AlertBanner, Modal } from '@/components/ui';
 import {
   ApiError,
+  MAX_PDF_BYTES,
+  MAX_UPLOAD_MB,
   getApiErrorMessage,
   submitCgpaRequest,
   uploadCgpaSupportingDoc,
@@ -21,8 +23,6 @@ interface FormErrors {
   reason?: string;
   file?: string;
 }
-
-const MAX_PDF_BYTES = 5 * 1024 * 1024;
 
 function validateForm(
   currentVerifiedCgpa: number,
@@ -53,7 +53,7 @@ function validateForm(
     if (file.type !== 'application/pdf') {
       errs.file = 'Supporting academic document must be a PDF file.';
     } else if (file.size > MAX_PDF_BYTES) {
-      errs.file = 'Supporting document must be 5 MB or smaller.';
+      errs.file = `Supporting document must be ${MAX_UPLOAD_MB} MB or smaller.`;
     }
   }
 
@@ -208,7 +208,7 @@ export function StudentCgpaRequestModal({
         </label>
 
         <label>
-          Supporting academic document (optional PDF, max 5 MB)
+          Supporting academic document (optional PDF, max {MAX_UPLOAD_MB} MB)
           <input
             ref={fileInputRef}
             type="file"

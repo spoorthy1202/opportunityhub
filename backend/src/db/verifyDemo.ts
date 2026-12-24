@@ -1,6 +1,5 @@
-import fs from 'fs';
 import { pool } from './pool';
-import { filePathFor } from '../services/storage';
+import { readConfirmedFile } from '../services/storage';
 import { canTransition, Status } from '../services/applications';
 import { evaluateEligibility } from '../services/eligibility';
 
@@ -187,16 +186,12 @@ export async function verifyDemoDatabase() {
   let missingFiles = 0;
   let invalidPdfFiles = 0;
   for (const { key } of fileKeys) {
-    const p = filePathFor(key);
-    if (!fs.existsSync(p)) {
+    const file = await readConfirmedFile(key);
+    if (!file) {
       missingFiles++;
       continue;
     }
-    const fd = fs.openSync(p, 'r');
-    const buf = Buffer.alloc(4);
-    fs.readSync(fd, buf, 0, 4, 0);
-    fs.closeSync(fd);
-    if (buf.toString('utf8') !== '%PDF') invalidPdfFiles++;
+    if (file.content.subarray(0, 4).toString('utf8') !== '%PDF') invalidPdfFiles++;
   }
 
   const report = {
