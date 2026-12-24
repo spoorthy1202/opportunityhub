@@ -18,7 +18,7 @@ services:
     runtime: node
     plan: free
     rootDir: backend
-    buildCommand: npm ci && npm run build
+    buildCommand: npm ci --include=dev && npm run build
     # 1. Apply the idempotent schema.
     # 2. Create the initial admin only when BOOTSTRAP_ADMIN_EMAIL is set. The script
     #    never overwrites an existing account, so it is safe on every restart; remove
