@@ -39,12 +39,17 @@ describe('LoginPage', () => {
     registerStudentMock.mockReset();
   });
 
-  it('lists all five seeded demonstration accounts including ben@oh.dev', () => {
+  it('lists student and recruiter demo accounts without exposing admin quick-fill or password', () => {
     render(<LoginPage />);
-    for (const email of ['asha@oh.dev', 'ben@oh.dev', 'chitra@oh.dev', 'recruiter@oh.dev', 'admin@oh.dev']) {
+    for (const email of ['asha@oh.dev', 'ben@oh.dev', 'chitra@oh.dev', 'recruiter@oh.dev']) {
       expect(screen.getByText(email)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: `Fill demo credentials for ${email}` })).toBeInTheDocument();
     }
+    expect(screen.getByText('Kaveri Cloud Systems')).toBeInTheDocument();
+    expect(screen.queryByText('admin@oh.dev')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /admin@oh\.dev/i })).not.toBeInTheDocument();
     expect(screen.getByText(/not production credentials/i)).toBeInTheDocument();
+    expect(screen.getByText(/placement administrator access requires private credentials/i)).toBeInTheDocument();
   });
 
   it('signs in a user and redirects to their role dashboard', async () => {

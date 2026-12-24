@@ -31,7 +31,8 @@ test.describe('Phase 4D: Admin Workspace workflows, overrides & RBAC enforcement
 
     // Sign in as Admin
     await page.goto('/login');
-    await page.getByRole('button', { name: 'Fill demo credentials for admin@oh.dev' }).click();
+    await page.getByLabel('Email').fill('admin@oh.dev');
+    await page.getByLabel('Password').fill('Password@123');
     await page.getByRole('button', { name: 'Sign in' }).click();
     await expect(page).toHaveURL(/\/admin$/);
 
@@ -125,7 +126,8 @@ test.describe('Phase 4D: Admin Workspace workflows, overrides & RBAC enforcement
     await expect(page).toHaveURL(/\/login$/);
 
     // Sign in as Admin and apply on behalf of Kiran to the closed ineligible role
-    await page.getByRole('button', { name: 'Fill demo credentials for admin@oh.dev' }).click();
+    await page.getByLabel('Email').fill('admin@oh.dev');
+    await page.getByLabel('Password').fill('Password@123');
     await page.getByRole('button', { name: 'Sign in' }).click();
     await expect(page).toHaveURL(/\/admin$/);
 
@@ -257,7 +259,8 @@ test.describe('Phase 4D: Admin Workspace workflows, overrides & RBAC enforcement
 
     // Sign in as Admin and provision new recruiter
     await page.goto('/login');
-    await page.getByRole('button', { name: 'Fill demo credentials for admin@oh.dev' }).click();
+    await page.getByLabel('Email').fill('admin@oh.dev');
+    await page.getByLabel('Password').fill('Password@123');
     await page.getByRole('button', { name: 'Sign in' }).click();
     await expect(page).toHaveURL(/\/admin$/);
 

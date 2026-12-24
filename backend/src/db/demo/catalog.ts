@@ -120,14 +120,19 @@ export interface DemoDataset {
   cgpaRequests: DemoCgpaRequest[];
 }
 
-const COMPANIES_SPEC: Array<{ name: string; domain: string; industry: string; recruiters: Array<{ name: string; handle: string }> }> = [
+const COMPANIES_SPEC: Array<{
+  name: string;
+  domain: string;
+  industry: string;
+  recruiters: Array<{ name: string; handle: string; email?: string }>;
+}> = [
   {
     name: 'Kaveri Cloud Systems',
     domain: 'kaveri-demo.example',
     industry: 'Cloud Infrastructure',
     recruiters: [
+      { name: 'Rita Recruiter', handle: 'recruiter', email: 'recruiter@oh.dev' },
       { name: 'Ananya Menon', handle: 'ananya.menon' },
-      { name: 'Rohan Desai', handle: 'rohan.desai' },
     ],
   },
   {
@@ -1285,13 +1290,18 @@ const ADMIN_OVERRIDE_NOTES = [
   'Special placement cell authorization for dual-track evaluation.',
 ];
 
-export function buildDemoDataset(): DemoDataset {
+export interface BuildDemoDatasetOptions {
+  /** Existing administrator UUID to preserve when seeding into an initialized database. */
+  adminId?: string;
+}
+
+export function buildDemoDataset(opts: BuildDemoDatasetOptions = {}): DemoDataset {
   const rng = new SeededRng(20260415);
 
   const admin = {
-    id: deterministicUuid('admin:placement'),
+    id: opts.adminId ?? deterministicUuid('admin:placement'),
     name: 'Dr. Rajeshwari Iyer',
-    email: 'placement.admin@campus-demo.edu',
+    email: 'admin@oh.dev',
   };
 
   // 1. 20 Companies + 28 Recruiters
@@ -1306,10 +1316,11 @@ export function buildDemoDataset(): DemoDataset {
     const list: DemoRecruiter[] = [];
     for (let rIdx = 0; rIdx < spec.recruiters.length; rIdx++) {
       const rSpec = spec.recruiters[rIdx];
+      const recEmail = rSpec.email ?? `${rSpec.handle}@${spec.domain}`;
       const rec: DemoRecruiter = {
-        id: deterministicUuid(`recruiter:${companyId}:${rSpec.handle}`),
+        id: deterministicUuid(`recruiter:${companyId}:${recEmail}`),
         name: rSpec.name,
-        email: `${rSpec.handle}@${spec.domain}`,
+        email: recEmail,
         companyId,
         companyName: spec.name,
       };
@@ -1319,7 +1330,7 @@ export function buildDemoDataset(): DemoDataset {
     companyRecruiters.set(companyId, list);
   }
 
-  // 2. 250 Students (first 5 are designated showcase accounts, remaining 245 deterministically generated)
+  // 2. 250 Students (first 8 are designated showcase & @oh.dev demo accounts, remaining 242 deterministically generated)
   const branchSeq = new Map<string, number>();
   function nextRegNo(gradYear: number, branch: string): string {
     const enrollYear = gradYear - 4;
@@ -1398,6 +1409,39 @@ export function buildDemoDataset(): DemoDataset {
       hasResume: true,
       activityTier: 'selective',
     },
+    {
+      name: 'Asha Rao',
+      email: 'asha@oh.dev',
+      branch: 'CSE',
+      graduationYear: 2026,
+      verifiedCgpa: 8.7,
+      initialCgpa: 8.7,
+      backlogs: 0,
+      hasResume: true,
+      activityTier: 'high',
+    },
+    {
+      name: 'Ben Thomas',
+      email: 'ben@oh.dev',
+      branch: 'ECE',
+      graduationYear: 2026,
+      verifiedCgpa: 7.1,
+      initialCgpa: 7.1,
+      backlogs: 1,
+      hasResume: true,
+      activityTier: 'moderate',
+    },
+    {
+      name: 'Chitra Nair',
+      email: 'chitra@oh.dev',
+      branch: 'CSE',
+      graduationYear: 2026,
+      verifiedCgpa: 6.4,
+      initialCgpa: 6.4,
+      backlogs: 0,
+      hasResume: true,
+      activityTier: 'selective',
+    },
   ];
 
   for (const d of designatedStudents) {
@@ -1418,7 +1462,7 @@ export function buildDemoDataset(): DemoDataset {
     });
   }
 
-  for (let i = 5; i < 250; i++) {
+  for (let i = designatedStudents.length; i < 250; i++) {
     const first = rng.pick(FIRST_NAMES);
     const last = rng.pick(LAST_NAMES);
     const name = `${first} ${last}`;
@@ -1589,8 +1633,9 @@ export function buildDemoDataset(): DemoDataset {
     });
   }
 
-  // Remaining 32 CGPA requests across students[5..60]: 11 more pending, 10 more approved (incl. 2 decreases), 7 more rejected, 4 more withdrawn
-  const poolIndices = rng.shuffle(Array.from({ length: 80 }, (_, k) => k + 6));
+  // Remaining 32 CGPA requests across students[9..88]: 11 more pending, 10 more approved (incl. 2 decreases), 7 more rejected, 4 more withdrawn
+  // Exclude designatedStudents (0..7) so advertised @oh.dev CGPAs remain exact.
+  const poolIndices = rng.shuffle(Array.from({ length: 80 }, (_, k) => k + 9));
   let cursor = 0;
 
   // 11 additional pending (total 12 pending) — includes 2 decreases for academic corrections
@@ -1733,12 +1778,16 @@ export function buildDemoDataset(): DemoDataset {
   for (const s of students) {
     studentTargets.set(s.id, s.resumeKey ? maxAppsForTier(s.activityTier) : 0);
   }
-  // Ensure designated showcase students have rich realistic histories
+  // Ensure designated showcase & @oh.dev demo students have rich realistic histories
+  // while leaving plenty of eligible open drives available to apply to live.
   studentTargets.set(students[0].id, 6); // Aarav Sharma (highly active)
   studentTargets.set(students[1].id, 3); // Meera Nair (pending CGPA)
   studentTargets.set(students[2].id, 4); // Karthik Reddy (approved CGPA)
   studentTargets.set(students[3].id, 2); // Divya Krishnan (rejected CGPA)
   studentTargets.set(students[4].id, 1); // Rohit Patel (limited eligibility)
+  studentTargets.set(students[5].id, 4); // Asha Rao (asha@oh.dev — CSE 8.70)
+  studentTargets.set(students[6].id, 2); // Ben Thomas (ben@oh.dev — ECE 7.10, 1 backlog)
+  studentTargets.set(students[7].id, 2); // Chitra Nair (chitra@oh.dev — CSE 6.40)
 
   function targetCountForDrive(d: DemoDrive): number {
     switch (d.popularity) {

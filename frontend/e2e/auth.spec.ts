@@ -35,10 +35,11 @@ test.describe('Phase 4A: Public pages, authentication, RBAC redirects & responsi
   }) => {
     await page.goto('/login');
 
-    // All five seeded demo accounts are visible including ben@oh.dev
-    for (const email of ['asha@oh.dev', 'ben@oh.dev', 'chitra@oh.dev', 'recruiter@oh.dev', 'admin@oh.dev']) {
+    // Public student & recruiter demo accounts are visible; admin credentials are never publicly quick-filled
+    for (const email of ['asha@oh.dev', 'ben@oh.dev', 'chitra@oh.dev', 'recruiter@oh.dev']) {
       await expect(page.getByText(email)).toBeVisible();
     }
+    await expect(page.getByRole('button', { name: /admin@oh\.dev/i })).toHaveCount(0);
 
     await page.getByRole('button', { name: 'Fill demo credentials for asha@oh.dev' }).click();
     await page.getByRole('button', { name: 'Sign in' }).click();
@@ -80,8 +81,9 @@ test.describe('Phase 4A: Public pages, authentication, RBAC redirects & responsi
     await page.getByRole('button', { name: 'Sign out' }).click();
     await expect(page).toHaveURL(/\/login$/);
 
-    // Admin login
-    await page.getByRole('button', { name: 'Fill demo credentials for admin@oh.dev' }).click();
+    // Admin login via private credentials form (no public admin quick-fill)
+    await page.getByLabel('Email').fill('admin@oh.dev');
+    await page.getByLabel('Password').fill('Password@123');
     await page.getByRole('button', { name: 'Sign in' }).click();
     await expect(page).toHaveURL(/\/admin$/);
     await expect(page.getByRole('heading', { name: 'Placement Cell Administration' })).toBeVisible();

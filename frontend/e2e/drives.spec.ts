@@ -223,7 +223,8 @@ test.describe('Phase 4E: Multi-profile drives, schedules, JD PDFs, preferences &
     await page.getByRole('button', { name: 'Sign out' }).click();
 
     // Sign in as Admin and apply on behalf to seeded 'Campus Engineering Drive' (ranked_two)
-    await page.getByRole('button', { name: 'Fill demo credentials for admin@oh.dev' }).click();
+    await page.getByLabel('Email').fill('admin@oh.dev');
+    await page.getByLabel('Password').fill('Password@123');
     await page.getByRole('button', { name: 'Sign in' }).click();
     await expect(page).toHaveURL(/\/admin$/);
 

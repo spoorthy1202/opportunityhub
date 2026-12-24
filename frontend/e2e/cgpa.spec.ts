@@ -82,7 +82,8 @@ test.describe('CGPA Change Approval Workflow (End-to-End)', () => {
     // 4. Admin logs in, rejects first (mandatory reason), verifying verified CGPA unchanged
     await page.getByRole('button', { name: 'Sign out' }).click();
     await expect(page).toHaveURL(/\/login$/);
-    await page.getByRole('button', { name: 'Fill demo credentials for admin@oh.dev' }).click();
+    await page.getByLabel('Email').fill('admin@oh.dev');
+    await page.getByLabel('Password').fill('Password@123');
     await page.getByRole('button', { name: 'Sign in' }).click();
     await expect(page).toHaveURL(/\/admin$/);
 
@@ -125,7 +126,8 @@ test.describe('CGPA Change Approval Workflow (End-to-End)', () => {
 
     // Admin inspects PDF and approves
     await page.getByRole('button', { name: 'Sign out' }).click();
-    await page.getByRole('button', { name: 'Fill demo credentials for admin@oh.dev' }).click();
+    await page.getByLabel('Email').fill('admin@oh.dev');
+    await page.getByLabel('Password').fill('Password@123');
     await page.getByRole('button', { name: 'Sign in' }).click();
     await expect(page).toHaveURL(/\/admin$/);
 

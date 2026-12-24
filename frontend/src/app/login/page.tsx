@@ -15,8 +15,7 @@ const DEMO_ACCOUNTS = [
   { role: 'Student (Eligible)', email: 'asha@oh.dev', note: 'CSE, 8.70 CGPA, 0 backlogs' },
   { role: 'Student (ECE / 1 backlog)', email: 'ben@oh.dev', note: 'ECE, 7.10 CGPA, 1 backlog' },
   { role: 'Student (Low CGPA)', email: 'chitra@oh.dev', note: 'CSE, 6.40 CGPA, 0 backlogs' },
-  { role: 'Recruiter', email: 'recruiter@oh.dev', note: 'Acme Technologies' },
-  { role: 'Placement Admin', email: 'admin@oh.dev', note: 'Operations & overrides' },
+  { role: 'Recruiter', email: 'recruiter@oh.dev', note: 'Kaveri Cloud Systems' },
 ];
 
 interface FieldErrors {
@@ -177,8 +176,9 @@ function LoginContent() {
               <span className="muted mono">Password@123</span>
             </div>
             <div className="demo-notice">
-              For local and evaluation demos only. These are seeded sample accounts, not production
-              credentials.
+              For evaluation demos only (seeded student and recruiter accounts, not production
+              credentials). Placement administrator access requires private credentials and is not
+              publicly listed.
             </div>
             <div className="table-wrap">
               <table>

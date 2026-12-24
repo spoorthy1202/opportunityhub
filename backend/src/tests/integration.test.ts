@@ -2847,3 +2847,152 @@ test('27. PostgreSQL BYTEA file storage: persistence across restarts, oversized 
   assert.equal(remaining.length, 2);
   assert.ok(remaining.every((r) => r.is_staged === false));
 });
+
+test('28. Rich demo seed preserves renamed admin@oh.dev ID/password, blocks duplicate admins, includes @oh.dev accounts, and is strictly idempotent', async () => {
+  await resetDb();
+  const prevConfirm = process.env.CONFIRM_DEMO_SEED_DB;
+  process.env.CONFIRM_DEMO_SEED_DB = 'true';
+
+  try {
+    const { runDemoSeed } = await import('../db/seedDemo');
+
+    // 1. Pre-existing misnamed admin@oh.com with a private custom password
+    const customPassword = 'PrivateAdmin#2026!';
+    const customHash = await bcrypt.hash(customPassword, 10);
+    const { rows: adminRows } = await pool.query<{ id: string }>(
+      `INSERT INTO users (email, password_hash, name, role)
+       VALUES ('admin@oh.com', $1, 'Existing Placement Admin', 'admin')
+       RETURNING id`,
+      [customHash]
+    );
+    const originalAdminId = adminRows[0].id;
+
+    // 2. seedDemo MUST refuse while admin@oh.com exists without admin@oh.dev (no duplicate admin, atomic rollback)
+    await assert.rejects(
+      () => runDemoSeed({ demoPassword: 'Password@123' }),
+      /Refusing to create a duplicate admin account/i
+    );
+    const { rows: afterRefusal } = await pool.query<{ email: string; role: string }>(
+      `SELECT email, role FROM users`
+    );
+    assert.equal(afterRefusal.length, 1);
+    assert.equal(afterRefusal[0].email, 'admin@oh.com');
+
+    // 3. Rename admin@oh.com -> admin@oh.dev preserving ID & password_hash
+    await pool.query(`UPDATE users SET email = 'admin@oh.dev' WHERE id = $1`, [originalAdminId]);
+
+    // 4. First run of runDemoSeed succeeds and preserves existing admin@oh.dev
+    const firstRun = await runDemoSeed({ demoPassword: 'Password@123' });
+    assert.equal(firstRun.adminPreserved, true);
+    assert.equal(firstRun.adminId, originalAdminId);
+    assert.equal(firstRun.insertedCompanies, 20);
+    assert.equal(firstRun.insertedDrives, 40);
+
+    // Exactly 1 admin exists, with original ID and original private password_hash
+    const { rows: admins } = await pool.query<{ id: string; email: string; password_hash: string }>(
+      `SELECT id, email, password_hash FROM users WHERE role = 'admin'`
+    );
+    assert.equal(admins.length, 1);
+    assert.equal(admins[0].id, originalAdminId);
+    assert.equal(admins[0].email, 'admin@oh.dev');
+    assert.equal(admins[0].password_hash, customHash);
+
+    // Existing admin logs in ONLY with private custom password, NOT Password@123
+    const badAdminLogin = await request(app)
+      .post('/auth/login')
+      .send({ email: 'admin@oh.dev', password: 'Password@123' });
+    assert.equal(badAdminLogin.status, 401);
+    const okAdminLogin = await request(app)
+      .post('/auth/login')
+      .send({ email: 'admin@oh.dev', password: customPassword });
+    assert.equal(okAdminLogin.status, 200);
+    assert.equal(okAdminLogin.body.user.id, originalAdminId);
+
+    // Admin overrides and reviewed CGPA requests reference originalAdminId
+    const { rows: overrideActors } = await pool.query<{ actor_id: string }>(
+      `SELECT DISTINCT actor_id FROM application_events WHERE is_override = true`
+    );
+    assert.deepEqual(
+      overrideActors.map((r) => r.actor_id),
+      [originalAdminId]
+    );
+    const { rows: cgpaReviewers } = await pool.query<{ reviewed_by: string }>(
+      `SELECT DISTINCT reviewed_by FROM cgpa_change_requests WHERE reviewed_by IS NOT NULL`
+    );
+    assert.deepEqual(
+      cgpaReviewers.map((r) => r.reviewed_by),
+      [originalAdminId]
+    );
+
+    // All @oh.dev student & recruiter accounts exist with expected company / profiles
+    const { rows: recRows } = await pool.query<{ email: string; company_name: string }>(
+      `SELECT u.email, c.name AS company_name
+         FROM users u
+         JOIN companies c ON c.id = u.company_id
+        WHERE u.email = 'recruiter@oh.dev'`
+    );
+    assert.equal(recRows.length, 1);
+    assert.equal(recRows[0].company_name, 'Kaveri Cloud Systems');
+
+    const { rows: stuRows } = await pool.query<{ email: string; branch: string; cgpa: string; backlogs: number }>(
+      `SELECT u.email, sp.branch, sp.cgpa::text, sp.backlogs
+         FROM users u
+         JOIN student_profiles sp ON sp.user_id = u.id
+        WHERE u.email IN ('asha@oh.dev', 'ben@oh.dev', 'chitra@oh.dev')
+        ORDER BY u.email ASC`
+    );
+    assert.equal(stuRows.length, 3);
+    assert.equal(stuRows[0].email, 'asha@oh.dev');
+    assert.equal(Number(stuRows[0].cgpa), 8.7);
+    assert.equal(stuRows[1].email, 'ben@oh.dev');
+    assert.equal(stuRows[1].backlogs, 1);
+    assert.equal(stuRows[2].email, 'chitra@oh.dev');
+    assert.equal(Number(stuRows[2].cgpa), 6.4);
+
+    // Verify recruiter@oh.dev and asha@oh.dev can sign in
+    assert.equal(
+      (await request(app).post('/auth/login').send({ email: 'recruiter@oh.dev', password: 'Password@123' })).status,
+      200
+    );
+    assert.equal(
+      (await request(app).post('/auth/login').send({ email: 'asha@oh.dev', password: 'Password@123' })).status,
+      200
+    );
+
+    // Verify synthetic PDFs stored in PostgreSQL BYTEA
+    const { rows: pdfCountBefore } = await pool.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM stored_files WHERE is_staged = false`
+    );
+    assert.ok(pdfCountBefore[0].cnt >= 250);
+
+    // 5. Second run of runDemoSeed is strictly idempotent (0 inserted rows, preserved password & PDFs)
+    const secondRun = await runDemoSeed({ demoPassword: 'DifferentPassword@999' });
+    assert.equal(secondRun.adminPreserved, true);
+    assert.equal(secondRun.insertedCompanies, 0);
+    assert.equal(secondRun.insertedUsers, 0);
+    assert.equal(secondRun.insertedDrives, 0);
+    assert.equal(secondRun.insertedProfiles, 0);
+    assert.equal(secondRun.insertedRounds, 0);
+    assert.equal(secondRun.insertedApps, 0);
+    assert.equal(secondRun.insertedEvents, 0);
+    assert.equal(secondRun.insertedCgpaReqs, 0);
+
+    const { rows: pdfCountAfter } = await pool.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM stored_files WHERE is_staged = false`
+    );
+    assert.equal(pdfCountAfter[0].cnt, pdfCountBefore[0].cnt);
+
+    // Even after 2nd run with a different demoPassword, existing passwords remain untouched!
+    assert.equal(
+      (await request(app).post('/auth/login').send({ email: 'admin@oh.dev', password: customPassword })).status,
+      200
+    );
+    assert.equal(
+      (await request(app).post('/auth/login').send({ email: 'asha@oh.dev', password: 'Password@123' })).status,
+      200
+    );
+  } finally {
+    if (prevConfirm === undefined) delete process.env.CONFIRM_DEMO_SEED_DB;
+    else process.env.CONFIRM_DEMO_SEED_DB = prevConfirm;
+  }
+});

@@ -264,10 +264,10 @@ DATABASE_URL="postgres://postgres:<password>@localhost:5432/opportunityhub_demo"
 DATABASE_URL="postgres://postgres:<password>@localhost:5432/opportunityhub_demo" UPLOAD_DIR=./uploads-demo npm run db:verify-demo
 ```
 
-Designated demo accounts (default password `Password@123`, configurable via `DEMO_SEED_PASSWORD`):
-- **Placement Admin:** `placement.admin@campus-demo.edu`
-- **Recruiters (same company isolation demo):** `ananya.menon@kaveri-demo.example`, `rohan.desai@kaveri-demo.example` (Kaveri Cloud Systems); `vikram.kulkarni@aranya-demo.example` (Aranya Semiconductor)
-- **Students:** `aarav.sharma@campus-demo.edu` (active, 8.92 CGPA), `meera.nair@campus-demo.edu` (pending CGPA request 7.82 -> 8.34), `karthik.reddy@campus-demo.edu` (approved CGPA 7.65 -> 8.22), `divya.krishnan@campus-demo.edu` (rejected CGPA request), `rohit.patel@campus-demo.edu` (limited eligibility)
+Designated demonstration accounts (demo password `Password@123` for local sandboxes, configurable via `DEMO_SEED_PASSWORD`; existing `admin@oh.dev` credentials are always preserved unchanged):
+- **Placement Admin:** `admin@oh.dev` (private credentials; not publicly quick-filled on the login page)
+- **Recruiters (same company isolation demo):** `recruiter@oh.dev`, `ananya.menon@kaveri-demo.example` (Kaveri Cloud Systems); `vikram.kulkarni@aranya-demo.example` (Aranya Semiconductor)
+- **Students:** `asha@oh.dev` (CSE 8.70), `ben@oh.dev` (ECE 7.10, 1 backlog), `chitra@oh.dev` (CSE 6.40), `aarav.sharma@campus-demo.edu` (active, 8.92 CGPA), `meera.nair@campus-demo.edu` (pending CGPA request 7.82 -> 8.34), `karthik.reddy@campus-demo.edu` (approved CGPA 7.65 -> 8.22), `divya.krishnan@campus-demo.edu` (rejected CGPA request), `rohit.patel@campus-demo.edu` (limited eligibility)
 
 ### Option 3: Docker Compose
 

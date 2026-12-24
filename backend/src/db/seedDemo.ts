@@ -49,13 +49,37 @@ export async function runDemoSeed(opts: RunDemoSeedOptions = {}) {
     );
   }
 
-  const dataset = buildDemoDataset();
   const demoPassword = opts.demoPassword ?? process.env.DEMO_SEED_PASSWORD ?? 'Password@123';
   const passwordHash = await bcrypt.hash(demoPassword, 10);
   const anchorMs = Date.now();
 
-  const summary = await withTx(async (db) => {
+  const { dataset, summary } = await withTx(async (db) => {
     await db.query('SELECT pg_advisory_xact_lock($1)', [DEMO_ADVISORY_LOCK_KEY]);
+
+    // Explicitly check existing administrator accounts to guarantee zero duplicate admins
+    // and preserve admin@oh.dev's existing ID, password_hash, permissions, and records.
+    const { rows: existingAdmins } = await db.query<{ id: string; email: string }>(
+      `SELECT id, email FROM users WHERE role = 'admin' ORDER BY created_at ASC, id ASC`
+    );
+    const existingTargetAdmin = existingAdmins.find(
+      (row) => row.email.toLowerCase() === 'admin@oh.dev'
+    );
+    if (!existingTargetAdmin && existingAdmins.length > 0) {
+      const foundEmails = existingAdmins.map((row) => row.email).join(', ');
+      throw new Error(
+        `Found existing administrator account(s) (${foundEmails}) without admin@oh.dev. ` +
+          `Refusing to create a duplicate admin account. Rename the existing administrator to admin@oh.dev first, then re-run seedDemo.`
+      );
+    }
+    if (existingTargetAdmin && existingAdmins.length > 1) {
+      const foundEmails = existingAdmins.map((row) => row.email).join(', ');
+      throw new Error(
+        `Found multiple administrator accounts (${foundEmails}). Resolve duplicate administrators before running seedDemo.`
+      );
+    }
+
+    const dataset = buildDemoDataset({ adminId: existingTargetAdmin?.id });
+    const adminPreserved = Boolean(existingTargetAdmin);
 
     let insertedCompanies = 0;
     let insertedUsers = 0;
@@ -75,8 +99,9 @@ export async function runDemoSeed(opts: RunDemoSeedOptions = {}) {
       insertedCompanies += r.rowCount ?? 0;
     }
 
-    // 2. Placement Administrator (preserve existing password if already present)
-    {
+    // 2. Placement Administrator (preserve existing admin@oh.dev ID, password, permissions & records;
+    //    only create admin@oh.dev when seeding into an empty database with zero existing admins)
+    if (!existingTargetAdmin) {
       const r = await db.query(
         `INSERT INTO users (id, email, password_hash, name, role)
          VALUES ($1, $2, $3, $4, 'admin')
@@ -110,7 +135,7 @@ export async function runDemoSeed(opts: RunDemoSeedOptions = {}) {
       await db.query(
         `INSERT INTO student_profiles (user_id, branch, cgpa, backlogs, resume_key, registration_number, graduation_year)
          VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (user_id) DO NOTHING`,
+         ON CONFLICT DO NOTHING`,
         [
           s.id,
           s.branch,
@@ -263,15 +288,21 @@ export async function runDemoSeed(opts: RunDemoSeedOptions = {}) {
     }
 
     return {
-      dbName,
-      insertedCompanies,
-      insertedUsers,
-      insertedDrives,
-      insertedProfiles,
-      insertedRounds,
-      insertedApps,
-      insertedEvents,
-      insertedCgpaReqs,
+      dataset,
+      summary: {
+        dbName,
+        adminId: dataset.admin.id,
+        adminEmail: dataset.admin.email,
+        adminPreserved,
+        insertedCompanies,
+        insertedUsers,
+        insertedDrives,
+        insertedProfiles,
+        insertedRounds,
+        insertedApps,
+        insertedEvents,
+        insertedCgpaReqs,
+      },
     };
   });
 
@@ -335,10 +366,15 @@ export async function runDemoSeed(opts: RunDemoSeedOptions = {}) {
   console.log(
     `Rich demo seed completed against "${summary.dbName}" (new rows: ${summary.insertedCompanies} companies, ${summary.insertedUsers} users, ${summary.insertedDrives} drives, ${summary.insertedProfiles} profiles, ${summary.insertedRounds} rounds, ${summary.insertedApps} applications, ${summary.insertedEvents} events, ${summary.insertedCgpaReqs} CGPA requests; verified ${pdfCount} synthetic PDFs).`
   );
-  console.log('Designated demo accounts (demo password from DEMO_SEED_PASSWORD or Password@123):');
-  console.log(`  Admin:      ${dataset.admin.email}`);
-  console.log('  Recruiters: ananya.menon@kaveri-demo.example | rohan.desai@kaveri-demo.example | vikram.kulkarni@aranya-demo.example');
-  console.log('  Students:   aarav.sharma@campus-demo.edu (active) | meera.nair@campus-demo.edu (pending CGPA)');
+  console.log('Designated demo accounts:');
+  console.log(
+    summary.adminPreserved
+      ? `  Admin:      ${dataset.admin.email} (preserved existing account ID, permissions, and private password)`
+      : `  Admin:      ${dataset.admin.email} (created for empty demo DB)`
+  );
+  console.log('  Recruiters: recruiter@oh.dev | ananya.menon@kaveri-demo.example (Kaveri Cloud Systems) | vikram.kulkarni@aranya-demo.example');
+  console.log('  Students:   asha@oh.dev (CSE 8.70) | ben@oh.dev (ECE 7.10, 1 backlog) | chitra@oh.dev (CSE 6.40)');
+  console.log('              aarav.sharma@campus-demo.edu (active) | meera.nair@campus-demo.edu (pending CGPA)');
   console.log('              karthik.reddy@campus-demo.edu (approved CGPA) | divya.krishnan@campus-demo.edu (rejected CGPA)');
   console.log('              rohit.patel@campus-demo.edu (limited eligibility)');
 
